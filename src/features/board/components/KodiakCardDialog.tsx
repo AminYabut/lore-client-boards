@@ -163,7 +163,7 @@ export function KodiakCardDialog({
                   setValidationError(null)
                   setDraft((current) => ({ ...current, id: event.target.value }))
                 }}
-                placeholder="KOD-001"
+                placeholder="TASK-001"
               />
               <small>{t('kodiakBoardFieldIdHint')}</small>
             </label>
@@ -231,7 +231,7 @@ export function KodiakCardDialog({
                 value={draft.branch}
                 disabled={busy}
                 onChange={(event) => setDraft((current) => ({ ...current, branch: event.target.value }))}
-                placeholder="feat/kodiak-task"
+                placeholder="feat/gameplay-task"
               />
               <datalist id="kodiak-card-branch-options">
                 {activeLocalBranches.map((branch) => (
@@ -263,7 +263,7 @@ export function KodiakCardDialog({
                 setValidationError(null)
                 setDraft((current) => ({ ...current, claimedUassetsText: event.target.value }))
               }}
-              placeholder="Content/Characters/Bear/BP_KodiakGrizzly.uasset"
+              placeholder="Content/Characters/Hero/BP_PlayerCharacter.uasset"
               rows={4}
             />
             {overlappingClaims.length > 0 && (

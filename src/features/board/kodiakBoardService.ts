@@ -8,36 +8,39 @@ function createInitialDemoCards(): KodiakCard[] {
   const now = Date.now()
   return [
     {
-      id: 'KOD-001',
-      title: 'Tune grizzly scent-cone detection in blizzard visibility',
-      epic: 'AI Wildlife',
+      id: 'TASK-001',
+      title: 'Refine character sprint and air-control responsiveness',
+      epic: 'Gameplay',
       status: 'in_progress',
-      assignee: 'Scott',
-      branch: 'feat/kodiak-board',
-      claimedUassets: ['Content/AI/Bear/BT_KodiakGrizzly.uasset', 'Content/Characters/Bear/BP_KodiakGrizzly.uasset'],
-      notes: 'Verify perception falloff curve when wind speed exceeds 18 m/s.',
+      assignee: 'Alex',
+      branch: 'feat/player-movement',
+      claimedUassets: [
+        'Content/Characters/Hero/ABP_PlayerCharacter.uasset',
+        'Content/Characters/Hero/BP_PlayerCharacter.uasset'
+      ],
+      notes: 'Validate braking deceleration and jump buffer window at 60 and 120 FPS.',
       updatedAt: now - 1_800_000
     },
     {
-      id: 'KOD-002',
-      title: 'Add woodstove ember audio occlusion inside log cabin',
-      epic: 'Audio & Ambience',
+      id: 'TASK-002',
+      title: 'Bind ambient reverb send levels to interior audio volumes',
+      epic: 'Audio',
       status: 'todo',
       assignee: 'Agent-Claude',
-      branch: 'feat/cabin-shelter',
-      claimedUassets: ['Content/Props/Cabin/BP_WoodStove.uasset'],
-      notes: 'Bind MetaSound attenuation parameter to cabin door state.',
+      branch: 'feat/audio-zones',
+      claimedUassets: ['Content/Audio/Mixes/MS_AmbientReverb.uasset'],
+      notes: 'Check MetaSound parameter interpolation when crossing portal bounds.',
       updatedAt: now - 3_600_000
     },
     {
-      id: 'KOD-003',
-      title: 'Bake snow deformation RVTs around outpost trailhead',
-      epic: 'World & Landscape',
+      id: 'TASK-003',
+      title: 'Balance lumen reflection roughness threshold in main level',
+      epic: 'Rendering',
       status: 'review',
-      assignee: 'Scott',
+      assignee: 'Sam',
       branch: 'main',
-      claimedUassets: ['Content/Maps/Outpost/L_OutpostTrailhead.umap'],
-      notes: 'Check RVT pool budget on 8 GB VRAM target.',
+      claimedUassets: ['Content/Maps/Main/L_ShowcaseArena.umap'],
+      notes: 'Verify GPU frame budget on 8 GB VRAM target.',
       updatedAt: now - 7_200_000
     }
   ]

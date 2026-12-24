@@ -98,9 +98,44 @@ export function isValidKodiakCardId(rawId: string): boolean {
   return !RESERVED_WINDOWS_IDS.has(id.toUpperCase())
 }
 
-export function nextKodiakCardId(cards: readonly KodiakCard[], prefix = 'KOD'): string {
-  const cleanPrefix = prefix.trim().toUpperCase() || 'KOD'
-  const pattern = new RegExp(`^${cleanPrefix}-(\\d+)$`, 'iu')
+export function deriveKodiakCardPrefix(repositoryName?: string): string {
+  const words = (repositoryName ?? '').match(/[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+/gu) ?? []
+  if (words.length === 0) return 'TASK'
+  if (words.length === 1) {
+    const word = words[0].toUpperCase()
+    if (word.length < 2) return 'TASK'
+    return word.length <= 5 ? word : word.slice(0, 4)
+  }
+  return words
+    .slice(0, 5)
+    .map((word) => word[0].toUpperCase())
+    .join('')
+}
+
+function detectDominantCardPrefix(cards: readonly KodiakCard[]): string | null {
+  const counts = new Map<string, number>()
+  let bestPrefix: string | null = null
+  let bestCount = 0
+
+  for (const card of cards) {
+    const match = card.id.trim().match(/^([A-Za-z][A-Za-z0-9]*)-(\d+)$/u)
+    if (!match?.[1]) continue
+    const prefix = match[1].toUpperCase()
+    const nextCount = (counts.get(prefix) ?? 0) + 1
+    counts.set(prefix, nextCount)
+    if (nextCount > bestCount) {
+      bestPrefix = prefix
+      bestCount = nextCount
+    }
+  }
+
+  return bestPrefix
+}
+
+export function nextKodiakCardId(cards: readonly KodiakCard[], repositoryName?: string): string {
+  const cleanPrefix = detectDominantCardPrefix(cards) ?? deriveKodiakCardPrefix(repositoryName)
+  const escapedPrefix = cleanPrefix.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const pattern = new RegExp(`^${escapedPrefix}-(\\d+)$`, 'iu')
   let maxNumber = 0
   const existingIds = new Set<string>()
 

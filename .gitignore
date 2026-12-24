@@ -20,3 +20,4 @@ Thumbs.db
 AGENTS.md
 .graphifyignore
 src-tauri/tauri.release.conf.json
+.kodiak/

@@ -5,6 +5,7 @@ export {
   analyzeClaimedAssets,
   collectBoardEpics,
   collectModifiedUnrealAssets,
+  deriveKodiakCardPrefix,
   extractAssigneeFromIdentity,
   filterAndGroupKodiakCards,
   findInvalidKodiakAssetPaths,

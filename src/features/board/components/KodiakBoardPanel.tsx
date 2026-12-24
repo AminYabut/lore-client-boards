@@ -38,6 +38,7 @@ import { KodiakCardDialog } from './KodiakCardDialog'
 
 export interface KodiakBoardPanelProps {
   applicationMode: ApplicationMode
+  repositoryName: string
   repositoryPath: string
   repositoryIdentity?: string
   defaultIdentity: string
@@ -59,6 +60,7 @@ interface EditorSession {
 
 export function KodiakBoardPanel({
   applicationMode,
+  repositoryName,
   repositoryPath,
   repositoryIdentity,
   defaultIdentity,
@@ -179,7 +181,7 @@ export function KodiakBoardPanel({
       sessionKey: editorSequenceRef.current,
       mode: 'create',
       draft: {
-        id: nextKodiakCardId(cards),
+        id: nextKodiakCardId(cards, repositoryName),
         title: '',
         epic: epicFilter,
         status,

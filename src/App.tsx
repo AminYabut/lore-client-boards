@@ -1193,6 +1193,7 @@ function App() {
                   <KodiakBoardPanel
                     key={activeRepositoryId}
                     applicationMode={applicationMode}
+                    repositoryName={activeRepository.name}
                     repositoryPath={activeRepository.path}
                     repositoryIdentity={activeRepository.identity}
                     defaultIdentity={preferences.defaultIdentity}
