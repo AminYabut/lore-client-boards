@@ -130,7 +130,7 @@ export function KodiakCardDialog({
             <Kanban size={17} />
           </span>
           <span>
-            <small>.kodiak/cards/{draft.id.trim() || 'ID'}.json</small>
+            <small>.boards/cards/{draft.id.trim() || 'ID'}.json</small>
             <h2 id="kodiak-card-dialog-title">
               {mode === 'create' ? t('kodiakBoardCreateCardTitle') : t('kodiakBoardEditCardTitle', { id: draft.id })}
             </h2>

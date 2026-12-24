@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic_file::write_resolved_file_atomically;
 
-const KODIAK_DIR_NAME: &str = ".kodiak";
+const KODIAK_DIR_NAME: &str = ".boards";
 const CARDS_DIR_NAME: &str = "cards";
 const MAX_CARD_FILE_BYTES: u64 = 256 * 1024;
 const MAX_ID_LEN: usize = 64;
@@ -499,11 +499,11 @@ mod tests {
     }
 
     #[test]
-    fn list_cards_returns_empty_without_creating_kodiak_directory() {
+    fn list_cards_returns_empty_without_creating_boards_directory() {
         let repo = create_test_repo();
         let cards = list_cards_in_root(repo.path()).expect("listing empty repo should succeed");
         assert!(cards.is_empty());
-        assert!(!repo.path().join(".kodiak").exists());
+        assert!(!repo.path().join(".boards").exists());
     }
 
     #[test]
@@ -525,7 +525,7 @@ mod tests {
             "Verify spring arm lag speed.\nCheck FOV curve."
         );
 
-        let file_path = repo.path().join(".kodiak/cards/TASK-001.json");
+        let file_path = repo.path().join(".boards/cards/TASK-001.json");
         let raw = fs::read_to_string(&file_path).expect("card JSON should be readable");
         assert!(raw.contains("\n\t\"id\": \"TASK-001\","));
         assert!(raw.contains(
@@ -541,7 +541,7 @@ mod tests {
     #[test]
     fn list_cards_accepts_minimal_agent_authored_json_and_ignores_temp_files() {
         let repo = create_test_repo();
-        let cards_dir = repo.path().join(".kodiak/cards");
+        let cards_dir = repo.path().join(".boards/cards");
         fs::create_dir_all(&cards_dir).unwrap();
 
         fs::write(
@@ -593,10 +593,10 @@ cards_dir.join("TASK-042.json"),
     fn delete_card_removes_file_and_is_idempotent() {
         let repo = create_test_repo();
         save_card_in_root(repo.path(), sample_card("TASK-009")).unwrap();
-        assert!(repo.path().join(".kodiak/cards/TASK-009.json").exists());
+        assert!(repo.path().join(".boards/cards/TASK-009.json").exists());
 
         delete_card_in_root(repo.path(), "TASK-009").expect("first delete should succeed");
-        assert!(!repo.path().join(".kodiak/cards/TASK-009.json").exists());
+        assert!(!repo.path().join(".boards/cards/TASK-009.json").exists());
 
         delete_card_in_root(repo.path(), "TASK-009").expect("second delete should be idempotent");
     }
