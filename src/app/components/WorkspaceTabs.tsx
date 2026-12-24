@@ -1,4 +1,4 @@
-import { FileStack, FolderTree, GitBranch, History, Tags } from 'lucide-react'
+import { FileStack, FolderTree, GitBranch, History, Kanban, Tags } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import type { NavigationView } from '../../types'
@@ -23,6 +23,7 @@ export function WorkspaceTabs({ activeView, changeCount, onViewChange }: Workspa
     { id: 'files', label: t('browseTab'), icon: FolderTree },
     { id: 'history', label: t('historyTab'), icon: History },
     { id: 'changes', label: t('changes'), icon: FileStack },
+    { id: 'board', label: t('boardTab'), icon: Kanban },
     ...(activeView === 'branches'
       ? [{ id: activeView, label: t('branchOverview'), icon: GitBranch }]
       : activeView === 'tags'
