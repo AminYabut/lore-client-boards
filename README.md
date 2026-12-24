@@ -15,6 +15,57 @@
 
 ---
 
+## Fork Additions: Workspace Task Board & Asset Claim Tracking
+
+> **`lore-client-kodiak`** is a public MIT-licensed fork of [**ArnoChenFx/lore-client**](https://github.com/ArnoChenFx/lore-client), created by ArnoChenFx. All upstream Lore Client functionality, architecture, and documentation remain intact below, and `src-tauri/src/lore_adapter.rs` is kept completely unmodified for full wire and workspace compatibility with stock `loreserver` and `lore-client`.
+
+### Highlights
+
+- **Integrated `Board` Tab**: Adds a 4-column Kanban workspace (`To Do`, `In Progress`, `Review`, `Done`) directly beside `Browse | History | Changes`, complete with drag-and-drop, keyboard-accessible column moves, full-text card/asset search, Epic filtering, and current-branch filtering across `en-US` and `zh-CN` in both light and dark themes.
+- **Repo-Scoped, Merge-Friendly Storage**: Persists each card as its own atomic, tab-indented JSON file at `<repo_root>/.kodiak/cards/<ID>.json`. Cards travel naturally with Lore revisions and branches without external databases, `loreserver` plugins, or monolithic JSON merge conflicts. Repositories without cards remain untouched on disk — no `.kodiak/` directory is created until the first card is saved.
+- **Unreal Engine `.uasset` / `.umap` Coordination**: Flags overlapping `claimedUassets` across active cards (`todo`, `in_progress`, `review`) before two contributors or agents edit the same unmergeable binary asset. Includes 1-click **Add modified** claiming from dirty working-tree Unreal assets, direct click-through from modified claimed assets to the `Changes` diff view, and 1-click Lore collaborative file lock acquisition.
+- **Dynamic Card ID Prefixes**: Automatically reuses a repository's dominant existing `<PREFIX>-001` convention, or derives a 2–5 uppercase ASCII letter prefix from the repository name (`TASK-001` fallback).
+
+### `.kodiak/cards/<ID>.json` Schema
+
+Each card lives at `<repo_root>/.kodiak/cards/<ID>.json` (UTF-8, tab-indented, trailing newline). The `Board` tab automatically reloads `.kodiak/cards/*.json` whenever the window regains focus or visibility, so edits made on disk by CLI scripts or AI coding agents show up immediately.
+
+```json
+{
+	"id": "TASK-001",
+	"title": "Refine character sprint and air-control responsiveness",
+	"epic": "Gameplay",
+	"status": "in_progress",
+	"assignee": "Alex",
+	"branch": "feat/player-movement",
+	"claimedUassets": [
+		"Content/Characters/Hero/ABP_PlayerCharacter.uasset",
+		"Content/Characters/Hero/BP_PlayerCharacter.uasset"
+	],
+	"notes": "Validate braking deceleration and jump buffer window at 60 and 120 FPS.",
+	"updatedAt": 1735056000000
+}
+```
+
+- **Required fields**: `id` (1–64 ASCII letters, digits, hyphens, or underscores, matching the `<ID>.json` filename stem) and `title` (non-empty, up to 240 bytes), plus `status`.
+- **Accepted `status` values**: Canonical `"todo"`, `"in_progress"`, `"review"`, `"done"`. For smooth hand/agent authoring, the parser also accepts `"Todo"`, `"TODO"`, `"inProgress"`, `"in-progress"`, `"In Progress"`, `"Review"`, `"REVIEW"`, `"Done"`, and `"DONE"`.
+- **Optional fields**: `epic`, `assignee`, `branch`, `claimedUassets` (normalized to repo-relative `/` paths and deduplicated case-insensitively), `notes`, and `updatedAt` (Unix epoch ms; defaults to `0` if omitted by an agent and stamped automatically when saved from the UI).
+
+### Copy-Paste `AGENTS.md` / `CLAUDE.md` Snippet for Your Lore Repo
+
+Drop the snippet below into your project's `AGENTS.md` or `CLAUDE.md` so AI coding agents coordinate tasks and binary Unreal asset claims alongside human teammates:
+
+````markdown
+## Task Board & Unreal Asset Coordination (`.kodiak/cards/`)
+
+- Task cards are stored one file per card at `.kodiak/cards/<ID>.json` (tab-indented JSON).
+- Before modifying any `.uasset` or `.umap` file, scan `.kodiak/cards/*.json` for cards whose `status` is `"todo"`, `"in_progress"`, or `"review"` to ensure none of your target asset paths appear in another active card's `claimedUassets`.
+- Claim work by creating or updating `.kodiak/cards/<ID>.json` with `"status": "in_progress"`, your agent identifier in `"assignee"`, the active branch in `"branch"`, and repo-relative forward-slash paths (e.g. `"Content/Characters/Hero/BP_PlayerCharacter.uasset"`) in `"claimedUassets"`.
+- Move `"status"` to `"review"` or `"done"` when finished so claimed binary assets are released for other contributors.
+````
+
+---
+
 ![History in the default compact workspace](docs/img/lore-client-revision-history-dark.png)
 
 ## Get started
