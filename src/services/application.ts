@@ -3,7 +3,7 @@ import { isTauri } from '@tauri-apps/api/core'
 import { invokeLogged } from './logging'
 
 /** 浏览器演示与桌面客户端共享的公开项目仓库地址。 */
-export const PROJECT_REPOSITORY_URL = 'https://github.com/ArnoChenFx/lore-client'
+export const PROJECT_REPOSITORY_URL = 'https://github.com/AminYabut/lore-client-boards'
 
 /** 更新弹窗使用的公开发布页地址。 */
 export const PROJECT_RELEASES_URL = `${PROJECT_REPOSITORY_URL}/releases`

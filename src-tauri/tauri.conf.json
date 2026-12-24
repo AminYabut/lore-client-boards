@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Lore Client",
-  "version": "0.2.23",
+  "version": "0.3.0",
   "identifier": "com.lore.client",
   "build": {
     "beforeDevCommand": "bun run dev",
@@ -32,12 +32,16 @@
   },
   "plugins": {
     "updater": {
-      "endpoints": [],
-      "pubkey": ""
+      "endpoints": ["https://github.com/AminYabut/lore-client-boards/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVFQzdCMTU2OUM4QTE4QUUKUldTdUdJcWNWckhIN2p0N1hFeWtCdlhVNkh6aVBrcnN6QUpSdlpoaWhaSllpQkVpaXNWRXlsaDIK",
+      "windows": {
+        "installMode": "passive"
+      }
     }
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": "all",
     "shortDescription": "Lore desktop version control client",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]

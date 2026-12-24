@@ -1,9 +1,10 @@
-name: Release Desktop Client
+name: Release Windows Desktop Client
 
 on:
   push:
     tags:
-      - 'v*.*.*'
+      - 'v*'
+  workflow_dispatch:
 
 concurrency:
   group: release-${{ github.ref_name }}
@@ -12,7 +13,6 @@ concurrency:
 jobs:
   verify:
     name: Validate Version and Tests
-    # 发布前在 Windows 校验版本和测试，跨平台检查由 CI 矩阵覆盖。
     runs-on: windows-latest
     steps:
       - name: Check out source
@@ -37,36 +37,24 @@ jobs:
         run: bun run build
 
   build:
-    name: Build ${{ matrix.name }}
+    name: Build Windows x64 (NSIS)
     needs: verify
+    runs-on: windows-latest
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Windows x64
-            platform: windows-latest
-            rustTargets: ''
-            tauriArgs: '--bundles nsis'
-          - name: Linux x64
-            platform: ubuntu-latest
-            rustTargets: ''
-            tauriArgs: '--bundles appimage,deb'
-          - name: macOS Universal
-            platform: macos-latest
-            rustTargets: 'aarch64-apple-darwin,x86_64-apple-darwin'
-            tauriArgs: '--target universal-apple-darwin --bundles app,dmg'
-    runs-on: ${{ matrix.platform }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Install Linux build dependencies
-        if: matrix.platform == 'ubuntu-latest'
+      - name: Verify Tauri signing secret is configured
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::Missing repository secret TAURI_SIGNING_PRIVATE_KEY."
+            exit 1
+          fi
 
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
@@ -75,8 +63,6 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.rustTargets }}
 
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
@@ -91,7 +77,7 @@ jobs:
           TAURI_UPDATER_PUBLIC_KEY: ${{ secrets.TAURI_UPDATER_PUBLIC_KEY }}
         run: bun run release:prepare "${{ github.ref_name }}"
 
-      - name: Build and upload release artifacts
+      - name: Build and upload signed Windows NSIS release artifacts
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -99,15 +85,15 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: 'Lore Client ${{ github.ref_name }}'
+          releaseName: 'Lore Client Boards ${{ github.ref_name }}'
           releaseBody: |
-            Release notes are generated after all platform artifacts have been uploaded.
+            Release notes are generated after Windows release artifacts have been uploaded.
           releaseDraft: true
           prerelease: false
           retryAttempts: 2
           uploadUpdaterJson: true
           updaterJsonPreferNsis: true
-          args: '${{ matrix.tauriArgs }} --config src-tauri/tauri.release.conf.json'
+          args: '--bundles nsis --config src-tauri/tauri.release.conf.json'
 
   publish:
     name: Publish GitHub Release
@@ -119,7 +105,6 @@ jobs:
       - name: Check out release history
         uses: actions/checkout@v4
         with:
-          # 生成准确的版本区间提交记录需要完整历史与全部标签，浅克隆无法解析上一个版本。
           fetch-depth: 0
 
       - name: Install Node.js
@@ -133,20 +118,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
           CURRENT_TAG: ${{ github.ref_name }}
         run: |
-          # 当前 Release 在此阶段仍是草稿，因此排除草稿后得到的第一项就是上一个已发布版本。
           previous_tag="$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')"
 
           {
             echo "## Changes"
             echo
             if [ -n "$previous_tag" ]; then
-              # 区间左开右闭：不重复上一版本的提交，同时包含当前标签指向的全部新提交。
               echo "Changes since [$previous_tag](https://github.com/${GITHUB_REPOSITORY}/releases/tag/$previous_tag):"
               echo
               git log "$previous_tag..$CURRENT_TAG" \
                 --pretty=format:"- %s ([%h](https://github.com/${GITHUB_REPOSITORY}/commit/%H))"
             else
-              # 首次发布没有可比较版本，退化为列出当前标签可达的完整提交历史。
               echo "Changes included in this first release:"
               echo
               git log "$CURRENT_TAG" \
@@ -154,7 +136,7 @@ jobs:
             fi
             echo
             echo
-            echo "Download the installer for your platform from the assets below. Existing installations can also check for and install updates from the client settings."
+            echo "Download the signed Windows NSIS installer from the assets below. Existing installations can also check for and install updates from Client Settings."
           } > release-notes.md
 
       - name: Verify updater manifest and publish release
@@ -164,9 +146,6 @@ jobs:
         run: |
           gh release download "${{ github.ref_name }}" --pattern latest.json --dir updater-manifest
           test -s updater-manifest/latest.json
-          # tauri-action 在构建阶段会把临时 releaseBody 同时写入 latest.json；发布前必须
-          # 将最终正文同步回更新清单，否则客户端版本号正确但会显示草稿占位说明。
           node scripts/sync-updater-manifest-notes.mjs updater-manifest/latest.json release-notes.md "${{ github.ref_name }}"
           gh release upload "${{ github.ref_name }}" updater-manifest/latest.json --clobber
-          # 只有更新清单替换成功后才公开 Release，避免用户观察到正文与客户端说明不一致。
           gh release edit "${{ github.ref_name }}" --notes-file release-notes.md --draft=false

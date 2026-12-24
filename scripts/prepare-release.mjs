@@ -6,7 +6,7 @@ const packageJsonPath = resolve(projectRoot, 'package.json')
 const tauriConfigPath = resolve(projectRoot, 'src-tauri', 'tauri.conf.json')
 const cargoTomlPath = resolve(projectRoot, 'src-tauri', 'Cargo.toml')
 const releaseConfigPath = resolve(projectRoot, 'src-tauri', 'tauri.release.conf.json')
-const updaterEndpoint = 'https://github.com/ArnoChenFx/lore-client/releases/latest/download/latest.json'
+const updaterEndpoint = 'https://github.com/AminYabut/lore-client-boards/releases/latest/download/latest.json'
 
 /**
  * 只接受三段式稳定语义版本标签。GitHub 的标签过滤器是 glob，仍需在真正构建前
@@ -47,7 +47,8 @@ async function main() {
     readFile(cargoTomlPath, 'utf8')
   ])
   const packageVersion = JSON.parse(packageJsonText).version
-  const tauriVersion = JSON.parse(tauriConfigText).version
+  const tauriConfig = JSON.parse(tauriConfigText)
+  const tauriVersion = tauriConfig.version
   const cargoVersion = readCargoPackageVersion(cargoToml)
   const versions = {
     'Git tag': tagVersion,
@@ -68,9 +69,11 @@ async function main() {
     return
   }
 
-  const publicKey = normalizePublicKey(process.env.TAURI_UPDATER_PUBLIC_KEY ?? '')
+  const publicKey = normalizePublicKey(
+    process.env.TAURI_UPDATER_PUBLIC_KEY || tauriConfig.plugins?.updater?.pubkey || ''
+  )
   if (!publicKey) {
-    throw new Error('Missing GitHub secret: TAURI_UPDATER_PUBLIC_KEY.')
+    throw new Error('Missing updater public key in TAURI_UPDATER_PUBLIC_KEY or src-tauri/tauri.conf.json.')
   }
 
   /*
