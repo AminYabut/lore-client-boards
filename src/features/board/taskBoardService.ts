@@ -1,15 +1,21 @@
 import { isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
-import { ignoreWorkspacePaths } from '../../services/lore'
+import { ignoreWorkspacePaths, listAuthIdentities, loadFileLockStatus } from '../../services/lore'
 import { invokeCommand } from '../../services/lore/core'
 import { repositoryPathKey } from '../../shared/lib'
-import type { ApplicationMode, LoreRepositoryNotification } from '../../types'
-import { parseClaimedUassetsInput, type KodiakBoardSyncResult, type KodiakCard } from './kodiakBoardModel'
+import type { ApplicationMode, LoreAuthIdentity, LoreFileLock, LoreRepositoryNotification } from '../../types'
+import {
+  normalizeTaskCard,
+  parseClaimedPathsInput,
+  sortTaskCards,
+  type TaskBoardSyncResult,
+  type TaskCard
+} from './taskBoardModel'
 
-const browserDemoCardsByRepository = new Map<string, KodiakCard[]>()
+const browserDemoCardsByRepository = new Map<string, TaskCard[]>()
 
-function createInitialDemoCards(): KodiakCard[] {
+function createInitialDemoCards(): TaskCard[] {
   const now = Date.now()
   return [
     {
@@ -17,13 +23,20 @@ function createInitialDemoCards(): KodiakCard[] {
       title: 'Refine character sprint and air-control responsiveness',
       epic: 'Gameplay',
       status: 'in_progress',
+      priority: 'high',
+      archived: false,
       assignee: 'Alex',
       branch: 'feat/player-movement',
-      claimedUassets: [
+      claimedPaths: [
         'Content/Characters/Hero/ABP_PlayerCharacter.uasset',
-        'Content/Characters/Hero/BP_PlayerCharacter.uasset'
+        'Content/Characters/Hero/BP_PlayerCharacter.uasset',
+        'SourceArt/Characters/Hero_Rig.blend'
       ],
-      notes: 'Validate braking deceleration and jump buffer window at 60 and 120 FPS.',
+      notes: [
+        'Validate braking deceleration and jump buffer window.',
+        '- [x] Tune sprint blendspace transition',
+        '- [ ] Verify 60 and 120 FPS air control'
+      ].join('\n'),
       updatedAt: now - 1_800_000
     },
     {
@@ -31,9 +44,11 @@ function createInitialDemoCards(): KodiakCard[] {
       title: 'Bind ambient reverb send levels to interior audio volumes',
       epic: 'Audio',
       status: 'todo',
+      priority: 'medium',
+      archived: false,
       assignee: 'Agent-Claude',
       branch: 'feat/audio-zones',
-      claimedUassets: ['Content/Audio/Mixes/MS_AmbientReverb.uasset'],
+      claimedPaths: ['Content/Audio/Mixes/MS_AmbientReverb.uasset'],
       notes: 'Check MetaSound parameter interpolation when crossing portal bounds.',
       updatedAt: now - 3_600_000
     },
@@ -42,16 +57,18 @@ function createInitialDemoCards(): KodiakCard[] {
       title: 'Balance lumen reflection roughness threshold in main level',
       epic: 'Rendering',
       status: 'review',
+      priority: 'low',
+      archived: false,
       assignee: 'Sam',
       branch: 'main',
-      claimedUassets: ['Content/Maps/Main/L_ShowcaseArena.umap'],
+      claimedPaths: ['Content/Maps/Main/L_ShowcaseArena.umap'],
       notes: 'Verify GPU frame budget on 8 GB VRAM target.',
       updatedAt: now - 7_200_000
     }
   ]
 }
 
-function readDemoCards(repositoryPath: string): KodiakCard[] {
+function readDemoCards(repositoryPath: string): TaskCard[] {
   const key = repositoryPath || '__demo__'
   const existing = browserDemoCardsByRepository.get(key)
   if (existing) return existing
@@ -60,31 +77,30 @@ function readDemoCards(repositoryPath: string): KodiakCard[] {
   return seeded
 }
 
-export async function listKodiakCards(applicationMode: ApplicationMode, repositoryPath: string): Promise<KodiakCard[]> {
+export async function listTaskCards(applicationMode: ApplicationMode, repositoryPath: string): Promise<TaskCard[]> {
   if (applicationMode === 'browser-demo') {
-    return [...readDemoCards(repositoryPath)].sort(
-      (left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id)
-    )
+    return sortTaskCards([...readDemoCards(repositoryPath)])
   }
   if (!repositoryPath.trim()) return []
-  return invokeCommand<KodiakCard[]>('kodiak_list_cards', { repositoryPath })
+  const cards = await invokeCommand<TaskCard[]>('board_list_cards', { repositoryPath })
+  return sortTaskCards(cards.map(normalizeTaskCard))
 }
 
-export async function saveKodiakCard(
+export async function saveTaskCard(
   applicationMode: ApplicationMode,
   repositoryPath: string,
-  card: KodiakCard
-): Promise<KodiakCard> {
+  card: TaskCard
+): Promise<TaskCard> {
   if (applicationMode === 'browser-demo') {
     const list = readDemoCards(repositoryPath)
-    const saved: KodiakCard = {
+    const saved: TaskCard = {
       ...card,
       id: card.id.trim(),
       title: card.title.trim(),
       epic: card.epic.trim(),
       assignee: card.assignee.trim(),
       branch: card.branch.trim(),
-      claimedUassets: parseClaimedUassetsInput(card.claimedUassets.join('\n')),
+      claimedPaths: parseClaimedPathsInput(card.claimedPaths.join('\n')),
       updatedAt: Date.now()
     }
     const next = list.filter((item) => item.id !== saved.id)
@@ -92,10 +108,11 @@ export async function saveKodiakCard(
     browserDemoCardsByRepository.set(repositoryPath || '__demo__', next)
     return saved
   }
-  return invokeCommand<KodiakCard>('kodiak_save_card', { repositoryPath, card })
+  const saved = await invokeCommand<TaskCard>('board_save_card', { repositoryPath, card })
+  return normalizeTaskCard(saved)
 }
 
-export async function deleteKodiakCard(
+export async function deleteTaskCard(
   applicationMode: ApplicationMode,
   repositoryPath: string,
   cardId: string
@@ -106,15 +123,15 @@ export async function deleteKodiakCard(
     browserDemoCardsByRepository.set(key, next)
     return
   }
-  await invokeCommand<void>('kodiak_delete_card', { repositoryPath, cardId })
+  await invokeCommand<void>('board_delete_card', { repositoryPath, cardId })
 }
 
-export async function syncKodiakCards(
+export async function syncTaskCards(
   applicationMode: ApplicationMode,
   repositoryPath: string
-): Promise<KodiakBoardSyncResult> {
+): Promise<TaskBoardSyncResult> {
   if (applicationMode === 'browser-demo') {
-    const cards = await listKodiakCards('browser-demo', repositoryPath)
+    const cards = await listTaskCards('browser-demo', repositoryPath)
     return {
       cards,
       syncState: 'localOnly',
@@ -128,7 +145,36 @@ export async function syncKodiakCards(
       syncedAt: Date.now()
     }
   }
-  return invokeCommand<KodiakBoardSyncResult>('kodiak_sync_cards', { repositoryPath })
+  const result = await invokeCommand<TaskBoardSyncResult>('board_sync_cards', { repositoryPath })
+  return {
+    ...result,
+    cards: sortTaskCards(result.cards.map(normalizeTaskCard))
+  }
+}
+
+export async function loadBoardClaimedFileLocks(
+  applicationMode: ApplicationMode,
+  repositoryPath: string,
+  branch: string,
+  paths: string[]
+): Promise<LoreFileLock[]> {
+  if (applicationMode !== 'tauri' || !repositoryPath.trim() || !branch.trim() || paths.length === 0) {
+    return []
+  }
+  try {
+    return await loadFileLockStatus(repositoryPath, branch, paths)
+  } catch {
+    return []
+  }
+}
+
+export async function loadBoardAuthIdentities(applicationMode: ApplicationMode): Promise<LoreAuthIdentity[]> {
+  if (applicationMode !== 'tauri') return []
+  try {
+    return await listAuthIdentities()
+  } catch {
+    return []
+  }
 }
 
 export async function subscribeBoardRepositoryNotifications(

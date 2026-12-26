@@ -3,9 +3,9 @@ mod application_links;
 mod asset_preview;
 mod atomic_file;
 mod client_preferences;
-mod kodiak_board;
 mod lore_adapter;
 mod revision_author_cache;
+mod task_board;
 
 /// 构建浏览器默认行为拦截插件。
 ///
@@ -197,10 +197,10 @@ pub fn run() {
             lore_adapter::operations::lore_branch_archive,
             lore_adapter::operations::lore_open_workspace,
             lore_adapter::operations::lore_reveal_workspace_file,
-            kodiak_board::kodiak_list_cards,
-            kodiak_board::kodiak_sync_cards,
-            kodiak_board::kodiak_save_card,
-            kodiak_board::kodiak_delete_card,
+            task_board::board_list_cards,
+            task_board::board_sync_cards,
+            task_board::board_save_card,
+            task_board::board_delete_card,
         ])
         .run(tauri::generate_context!())
         .expect("Failed to start Lore Client");

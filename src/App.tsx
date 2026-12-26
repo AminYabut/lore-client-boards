@@ -30,7 +30,7 @@ import {
   shouldUseBrowserUpdateDialogFixture,
   tags as demoTags
 } from './demo'
-import { KodiakBoardPanel } from './features/board'
+import { TaskBoardPanel } from './features/board'
 import { BranchOverview } from './features/branches'
 import { useAvailableExternalTools } from './features/external-tools'
 import {
@@ -1190,19 +1190,27 @@ function App() {
                 )}
 
                 {activeView === 'board' && (
-                  <KodiakBoardPanel
+                  <TaskBoardPanel
                     key={activeRepositoryId}
                     applicationMode={applicationMode}
                     repositoryName={activeRepository.name}
                     repositoryPath={activeRepository.path}
                     repositoryIdentity={activeRepository.identity}
                     defaultIdentity={preferences.defaultIdentity}
+                    boundAuthUserId={
+                      preferences.authAccountBindings.find(
+                        (binding) =>
+                          repositoryPathKey(binding.repositoryPath) === repositoryPathKey(activeRepository.path)
+                      )?.userId
+                    }
                     currentBranch={activeRepository.branch}
                     branches={activeSnapshot.branches}
                     changes={activeSnapshot.changes}
                     fileLocks={fileLocks}
                     lockAvailable={applicationMode === 'tauri'}
+                    remoteOnline={activeRepository.remoteState === 'online'}
                     onAcquireFileLocks={acquireActiveFileLocks}
+                    onReleaseFileLocks={releaseActiveFileLocks}
                     onRevealChange={revealLocalChange}
                     onRefreshWorkspace={refreshActiveRepositorySnapshot}
                     onNotify={notify}
