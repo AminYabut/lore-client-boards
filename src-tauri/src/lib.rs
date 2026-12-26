@@ -5,6 +5,7 @@ mod atomic_file;
 mod client_preferences;
 mod lore_adapter;
 mod revision_author_cache;
+mod task_board;
 
 /// 构建浏览器默认行为拦截插件。
 ///
@@ -196,6 +197,10 @@ pub fn run() {
             lore_adapter::operations::lore_branch_archive,
             lore_adapter::operations::lore_open_workspace,
             lore_adapter::operations::lore_reveal_workspace_file,
+            task_board::board_list_cards,
+            task_board::board_sync_cards,
+            task_board::board_save_card,
+            task_board::board_delete_card,
         ])
         .run(tauri::generate_context!())
         .expect("Failed to start Lore Client");

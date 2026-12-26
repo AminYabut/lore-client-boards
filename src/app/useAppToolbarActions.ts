@@ -119,7 +119,13 @@ export function useAppToolbarActions({
         onCreateTag()
         return
       }
-      if (action === 'branches' || action === 'tags' || action === 'files' || action === 'history') {
+      if (
+        action === 'branches' ||
+        action === 'tags' ||
+        action === 'files' ||
+        action === 'history' ||
+        action === 'board'
+      ) {
         if (!activeSnapshot) return openRepository()
         setActiveView(action)
         return

@@ -30,6 +30,7 @@ import {
   shouldUseBrowserUpdateDialogFixture,
   tags as demoTags
 } from './demo'
+import { TaskBoardPanel } from './features/board'
 import { BranchOverview } from './features/branches'
 import { useAvailableExternalTools } from './features/external-tools'
 import {
@@ -364,7 +365,8 @@ function App() {
    * 本地更改允许完全收起最右侧 Diff；其他一级视图仍需要 Revision Inspector，
    * 因此这里只在本地更改页根据独立偏好缩减外层工作区列数。
    */
-  const workspaceInspectorVisible = activeView !== 'changes' || preferences.localChangesDiffVisible
+  const workspaceInspectorVisible =
+    activeView !== 'board' && (activeView !== 'changes' || preferences.localChangesDiffVisible)
   const loadActiveRepositoryBinaryPreview = useCallback(
     (path: string, revision?: string, metadataOnly = false): Promise<BinaryFilePreview> =>
       loadBinaryFilePreview(activeRepository.path, path, revision, metadataOnly, preferences.binaryPreviewLimitMib),
@@ -379,8 +381,9 @@ function App() {
     async (revision: string, path: string) => loadRevisionText(activeRepository.path, revision, path),
     [activeRepository.path]
   )
-  // 浏览和本地变更使用独立的文件预览。后台刷新不能替隐藏的修订面板发出历史树或补丁请求。
-  const visibleRevision = activeView === 'files' || activeView === 'changes' ? null : selectedRevision
+  // 浏览、本地变更与看板不展示修订面板。后台刷新不能替隐藏的修订面板发出历史树或补丁请求。
+  const visibleRevision =
+    activeView === 'files' || activeView === 'changes' || activeView === 'board' ? null : selectedRevision
   const demoRevisionFiles = useMemo(() => {
     return applicationMode === 'browser-demo' && visibleRevision
       ? getDemoInspectorFiles(visibleRevision, demoInspectorFiles)
@@ -1182,6 +1185,34 @@ function App() {
                     onOpenLockManager={() => void openRepositoryTools('locks')}
                     onConflictAction={(action, files) => void resolveConflictFiles(action, files)}
                     onAbortConflict={() => void abortConflict()}
+                    onNotify={notify}
+                  />
+                )}
+
+                {activeView === 'board' && (
+                  <TaskBoardPanel
+                    key={activeRepositoryId}
+                    applicationMode={applicationMode}
+                    repositoryName={activeRepository.name}
+                    repositoryPath={activeRepository.path}
+                    repositoryIdentity={activeRepository.identity}
+                    defaultIdentity={preferences.defaultIdentity}
+                    boundAuthUserId={
+                      preferences.authAccountBindings.find(
+                        (binding) =>
+                          repositoryPathKey(binding.repositoryPath) === repositoryPathKey(activeRepository.path)
+                      )?.userId
+                    }
+                    currentBranch={activeRepository.branch}
+                    branches={activeSnapshot.branches}
+                    changes={activeSnapshot.changes}
+                    fileLocks={fileLocks}
+                    lockAvailable={applicationMode === 'tauri'}
+                    remoteOnline={activeRepository.remoteState === 'online'}
+                    onAcquireFileLocks={acquireActiveFileLocks}
+                    onReleaseFileLocks={releaseActiveFileLocks}
+                    onRevealChange={revealLocalChange}
+                    onRefreshWorkspace={refreshActiveRepositorySnapshot}
                     onNotify={notify}
                   />
                 )}

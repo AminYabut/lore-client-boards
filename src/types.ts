@@ -1,4 +1,4 @@
-export type NavigationView = 'history' | 'changes' | 'files' | 'branches' | 'tags'
+export type NavigationView = 'history' | 'changes' | 'files' | 'branches' | 'tags' | 'board'
 export type InspectorTab = 'changes' | 'tree'
 
 /**

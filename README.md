@@ -1,16 +1,16 @@
 <div align="center">
-  <img src="assets/app-icon.svg" alt="Lore Client app icon" width="112" height="112">
-  <h1>Lore Client</h1>
-  <p><strong>A visual desktop workspace for <a href="https://github.com/EpicGames/lore">Epic Games Lore</a>.</strong></p>
-  <p>Explore revisions, prepare changes, and manage large game projects and binary assets in one focused workspace.</p>
-  <p>
-    <img src="https://img.shields.io/badge/status-preview-d99a2b" alt="Project status: Preview">
-    <img src="https://img.shields.io/github/package-json/v/ArnoChenFx/lore-client?color=78a4ff&amp;label=version" alt="Version from package.json">
-    <img src="https://img.shields.io/badge/desktop-Tauri%202-24c8d8?logo=tauri&amp;logoColor=white" alt="Desktop framework: Tauri 2">
-    <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-59636e" alt="Platforms: Windows, Linux, and macOS">
-    <a href="LICENSE.txt"><img src="https://img.shields.io/badge/license-MIT-3f8f6b" alt="License: MIT"></a>
-  </p>
-  <p>English · <a href="docs/zh/README-zh.md">简体中文</a></p>
+	<img src="assets/app-icon.svg" alt="Lore Client app icon" width="112" height="112">
+	<h1>Lore Client</h1>
+	<p><strong>A visual desktop workspace for <a href="https://github.com/EpicGames/lore">Epic Games Lore</a>.</strong></p>
+	<p>Explore revisions, prepare changes, and manage large game projects and binary assets in one focused workspace.</p>
+	<p>
+		<img src="https://img.shields.io/badge/status-preview-d99a2b" alt="Project status: Preview">
+		<img src="https://img.shields.io/github/package-json/v/ArnoChenFx/lore-client?color=78a4ff&amp;label=version" alt="Version from package.json">
+		<img src="https://img.shields.io/badge/desktop-Tauri%202-24c8d8?logo=tauri&amp;logoColor=white" alt="Desktop framework: Tauri 2">
+		<img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-59636e" alt="Platforms: Windows, Linux, and macOS">
+		<a href="LICENSE.txt"><img src="https://img.shields.io/badge/license-MIT-3f8f6b" alt="License: MIT"></a>
+	</p>
+	<p>English · <a href="docs/zh/README-zh.md">简体中文</a></p>
 </div>
 
 ---
@@ -21,7 +21,7 @@
 
 1. Download [Lore Client for Windows, Linux or macOS](https://github.com/ArnoChenFx/lore-client/releases). The desktop app includes Lore.
 2. Open a local repository, initialize an existing folder, or connect to a Lore server to clone a project.
-3. Choose **Browse** to inspect local files, **History** to review revisions, or **Changes** to prepare your next commit.
+3. Choose **Browse** to inspect local files, **History** to review revisions, **Changes** to prepare your next commit, or **Board** to coordinate tasks and binary asset claims.
 
 ## Find your way around
 
@@ -50,6 +50,14 @@ Stage files or folders, compare changes in the built-in viewer or an external to
 Follow the current branch or switch to the topology graph to trace merges. Inspect authors, messages, changed files and complete revision trees. Compare branches, cherry-pick or revert revisions, and tag important milestones.
 
 ![Local and remote branches alongside the revision file tree](docs/img/lore-client-branch-overview-dark.png)
+
+## Coordinate tasks and binary asset claims
+
+Open **Board** to track repository work across **To Do**, **In Progress**, **Review**, and **Done** without leaving the client.
+
+- **Priority triage and checklists**: Sort cards automatically by priority (`critical`, `high`, `medium`, `low`) and `updatedAt`, filter by search (`/`), Epic, Assignee, or current branch, archive completed cards, and toggle `- [ ]` / `- [x]` Markdown checklists directly inside a card.
+- **Shared metadata sync and local disk mirror**: Cards sync automatically through `loreserver` shared repository metadata (`boards.card.<ID>` and `boards.tombstone.<ID>`) using Last-Write-Wins timestamps, and mirror atomically on disk as tab-indented UTF-8 JSON under `<repo_root>/.boards/cards/<ID>.json` (`notes` up to `3,072` bytes, compact card payload up to `4,096` bytes). Edits made by external CLI or IDE coding agents are picked up via file modification time, with 1-click **Ignore `.boards/`** for `.loreignore` and copyable `AGENTS.md` / `CLAUDE.md` rules.
+- **Binary and DCC lock coordination**: Claim Unreal Engine, DCC, VFX, audio, or source paths (`claimedPaths`, compatible with legacy `claimedUassets`), surface inline overlap warnings across active cards, pull modified working-tree assets with 1-click **Claim Modified**, jump straight to **Changes**, copy `<ID>: <title>` commit subjects, and acquire or release collaborative Lore file locks directly from a card.
 
 ## Work with your team
 
