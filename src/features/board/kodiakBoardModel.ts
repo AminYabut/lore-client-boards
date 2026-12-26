@@ -41,6 +41,14 @@ export interface KodiakBoardGroupedCards {
   done: KodiakCard[]
 }
 
+export type KodiakBoardSyncState = 'synced' | 'localOnly' | 'offline'
+
+export interface KodiakBoardSyncResult {
+  cards: KodiakCard[]
+  syncState: KodiakBoardSyncState
+  syncedAt: number
+}
+
 export interface KodiakAssetDiagnostic {
   path: string
   shortName: string
@@ -325,4 +333,15 @@ export function filterAndGroupKodiakCards(
   }
 
   return grouped
+}
+
+export function hasUnignoredBoardChanges(changes: readonly ChangeFile[]): boolean {
+  for (const change of changes) {
+    if (change.status === 'deleted') continue
+    const normalized = normalizeKodiakAssetPath(changeFilePath(change)).toLowerCase()
+    if (normalized === '.boards' || normalized.startsWith('.boards/')) {
+      return true
+    }
+  }
+  return false
 }

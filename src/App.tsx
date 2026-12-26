@@ -1204,6 +1204,7 @@ function App() {
                     lockAvailable={applicationMode === 'tauri'}
                     onAcquireFileLocks={acquireActiveFileLocks}
                     onRevealChange={revealLocalChange}
+                    onRefreshWorkspace={refreshActiveRepositorySnapshot}
                     onNotify={notify}
                   />
                 )}

@@ -9,6 +9,7 @@ import {
   extractAssigneeFromIdentity,
   filterAndGroupKodiakCards,
   findInvalidKodiakAssetPaths,
+  hasUnignoredBoardChanges,
   isValidKodiakCardId,
   nextKodiakCardId,
   parseClaimedUassetsInput,
@@ -134,5 +135,24 @@ describe('Workspace task board domain model', () => {
     expect(adjacentKodiakStatus('todo', -1)).toBeNull()
     expect(adjacentKodiakStatus('todo', 1)).toBe('in_progress')
     expect(extractAssigneeFromIdentity('Alex <alex@example.com>')).toBe('Alex')
+  })
+
+  it('detects unignored .boards/ changes while ignoring deleted entries and unrelated files', () => {
+    const baseClassification = { kind: 'text' as const, source: 'utf8' as const }
+    const makeChange = (path: string, name: string, status: ChangeFile['status']): ChangeFile => ({
+      id: `${path}/${name}`,
+      path,
+      name,
+      status,
+      staged: false,
+      additions: 1,
+      deletions: 0,
+      contentClassification: baseClassification
+    })
+
+    expect(hasUnignoredBoardChanges([makeChange('.boards/cards', 'TASK-001.json', 'added')])).toBe(true)
+    expect(hasUnignoredBoardChanges([makeChange('.boards\\cards', 'TASK-002.json', 'modified')])).toBe(true)
+    expect(hasUnignoredBoardChanges([makeChange('.boards/cards', 'TASK-003.json', 'deleted')])).toBe(false)
+    expect(hasUnignoredBoardChanges([makeChange('Content/Maps', 'L_Main.umap', 'modified')])).toBe(false)
   })
 })

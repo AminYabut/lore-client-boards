@@ -15,54 +15,66 @@
 
 ---
 
-## Fork Additions: Workspace Task Board & Asset Claim Tracking
+> **About `lore-client-boards`**: An MIT-licensed fork of [`ArnoChenFx/lore-client`](https://github.com/ArnoChenFx/lore-client) that adds integrated, repository-scoped **Kanban Task Boards**, **automatic `loreserver` metadata sync**, and **Unreal Engine `.uasset` / `.umap` claim tracking** for game teams and AI coding agents using [EpicGames/lore](https://github.com/EpicGames/lore). `lore_adapter.rs` remains unmodified so the client stays drop-in compatible with standard `loreserver` deployments and clean upstream rebases.
 
-> **`lore-client-boards`** is a public MIT-licensed fork of [**ArnoChenFx/lore-client**](https://github.com/ArnoChenFx/lore-client), created by ArnoChenFx. All upstream Lore Client functionality, architecture, and documentation remain intact below, and `src-tauri/src/lore_adapter.rs` is kept completely unmodified for full wire and workspace compatibility with stock `loreserver` and `lore-client`.
+## Fork Additions: Workspace Task Boards & Asset Claim Tracking
 
-### Highlights
+`lore-client-boards` adds an integrated **`Board`** tab right beside `Browse | History | Changes`:
 
-- **Integrated `Board` Tab**: Adds a 4-column Kanban workspace (`To Do`, `In Progress`, `Review`, `Done`) directly beside `Browse | History | Changes`, complete with drag-and-drop, keyboard-accessible column moves, full-text card/asset search, Epic filtering, and current-branch filtering across `en-US` and `zh-CN` in both light and dark themes.
-- **Repo-Scoped, Merge-Friendly Storage**: Persists each card as its own atomic, tab-indented JSON file at `<repo_root>/.boards/cards/<ID>.json`. Cards travel naturally with Lore revisions and branches without external databases, `loreserver` plugins, or monolithic JSON merge conflicts. Repositories without cards remain untouched on disk — no `.boards/` directory is created until the first card is saved.
-- **Unreal Engine `.uasset` / `.umap` Coordination**: Flags overlapping `claimedUassets` across active cards (`todo`, `in_progress`, `review`) before two contributors or agents edit the same unmergeable binary asset. Includes 1-click **Add modified** claiming from dirty working-tree Unreal assets, direct click-through from modified claimed assets to the `Changes` diff view, and 1-click Lore collaborative file lock acquisition.
-- **Dynamic Card ID Prefixes**: Automatically reuses a repository's dominant existing `<PREFIX>-001` convention, or derives a 2–5 uppercase ASCII letter prefix from the repository name (`TASK-001` fallback).
+- **Automatic Two-Way Collaborator Sync (`v0.3.1+`)**: Creating, moving, editing, or deleting a card syncs across collaborators in the background through `loreserver` shared repository metadata (`boards.card.<ID>` and `boards.tombstone.<ID>`) using Last-Write-Wins timestamps—no commit spam or working-tree conflicts required. The board listens to live repository notifications with an 8-second visible-tab poll (`Synced` / `Syncing…` / `Local` / `Offline`) and falls back to local disk files when offline or working in a local-only repository.
+- **Local Disk Mirror & AI Coding Agent Sync**: Every card mirrors atomically as a tab-indented UTF-8 JSON file in `<repo_root>/.boards/cards/<ID>.json`. If a local CLI or IDE agent creates or edits a `.json` card on disk, the client detects the newer file modification time, normalizes the card, updates the Kanban columns, and pushes it to `loreserver`.
+- **Clean Working Tree (`1-Click .loreignore`)**: When `.boards/` files appear in `Changes`, the board header surfaces a 1-click **`Ignore .boards/`** action to add `.boards` to `.loreignore` so card mirror churn stays out of code and asset commits. Opening a repository without cards leaves the disk untouched until the first card is created or pulled.
+- **Unreal Engine `.uasset` / `.umap` Collision Warnings**: Cards can claim repository-relative binary assets (`claimedUassets`). Overlapping claims across active cards (`todo`, `in_progress`, `review`) surface an inline warning before two contributors edit the same binary Blueprint.
+- **Live Working-Tree & Lore Lock Integration**:
+	- **1-Click Claim Modified**: Pull modified `.uasset` / `.umap` paths from your working tree straight into a card.
+	- **1-Click Lore File Locks**: Acquire collaborative Lore server file locks for unclaimed card assets from the card footer.
+	- **Jump to Changes**: Modified claimed assets link directly to that file in the `Changes` diff view.
+- **Smart Repo Prefixes**: Continues a repository's existing `<PREFIX>-001` numbering automatically, or derives a 2–5 letter prefix from the repository name (`TASK-001` fallback).
+- **Signed In-App Auto-Updates**: Windows NSIS `*-setup.exe` installs from [GitHub Releases](https://github.com/AminYabut/lore-client-boards/releases/latest) support signed over-the-air updates directly from **Client Settings → Check for Updates**.
 
-### `.boards/cards/<ID>.json` Schema
+### Card JSON Schema (`<repo_root>/.boards/cards/<ID>.json`)
 
-Each card lives at `<repo_root>/.boards/cards/<ID>.json` (UTF-8, tab-indented, trailing newline). The `Board` tab automatically reloads `.boards/cards/*.json` whenever the window regains focus or visibility, so edits made on disk by CLI scripts or AI coding agents show up immediately.
+Card files are UTF-8 JSON indented with literal tabs (`\t`):
 
 ```json
 {
-	"id": "TASK-001",
-	"title": "Refine character sprint and air-control responsiveness",
+	"id": "GAME-001",
+	"title": "Tune character sprint blendspace transitions",
 	"epic": "Gameplay",
 	"status": "in_progress",
 	"assignee": "Alex",
-	"branch": "feat/player-movement",
+	"branch": "feat/movement-polish",
 	"claimedUassets": [
 		"Content/Characters/Hero/ABP_PlayerCharacter.uasset",
 		"Content/Characters/Hero/BP_PlayerCharacter.uasset"
 	],
-	"notes": "Validate braking deceleration and jump buffer window at 60 and 120 FPS.",
-	"updatedAt": 1735056000000
+	"notes": "Verify slope-warping transition into crouch at low stamina.",
+	"updatedAt": 1798277640000
 }
 ```
 
-- **Required fields**: `id` (1–64 ASCII letters, digits, hyphens, or underscores, matching the `<ID>.json` filename stem) and `title` (non-empty, up to 240 bytes), plus `status`.
-- **Accepted `status` values**: Canonical `"todo"`, `"in_progress"`, `"review"`, `"done"`. For smooth hand/agent authoring, the parser also accepts `"Todo"`, `"TODO"`, `"inProgress"`, `"in-progress"`, `"In Progress"`, `"Review"`, `"REVIEW"`, `"Done"`, and `"DONE"`.
-- **Optional fields**: `epic`, `assignee`, `branch`, `claimedUassets` (normalized to repo-relative `/` paths and deduplicated case-insensitively), `notes`, and `updatedAt` (Unix epoch ms; defaults to `0` if omitted by an agent and stamped automatically when saved from the UI).
+| Field | Required | Description |
+| :--- | :--- | :--- |
+| `id` | Yes | Matches filename `<ID>.json` (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`). |
+| `title` | Yes | Single-line summary (`1–240` bytes). |
+| `status` | Yes | `"todo"`, `"in_progress"`, `"review"`, or `"done"` (reader also accepts `"in-progress"` / `"inProgress"`). |
+| `epic` | No | Grouping label (`0–160` bytes) used by the Epic filter dropdown. |
+| `assignee` | No | Developer name or AI agent handle (`0–160` bytes; prefills from Lore commit identity). |
+| `branch` | No | Associated Lore branch name (`0–160` bytes; supports 1-click active-branch filtering). |
+| `claimedUassets` | No | Repo-relative forward-slash paths (`Content/.../*.uasset` or `*.umap`, up to `256` entries). |
+| `notes` | No | Multi-line implementation notes or agent handoff context (up to `4,096` bytes / `4 KiB` to fit Lore repository metadata limits). |
+| `updatedAt` | No | Unix epoch milliseconds (stamped automatically on save or disk-edit promotion). |
 
-### Copy-Paste `AGENTS.md` / `CLAUDE.md` Snippet for Your Lore Repo
+### Drop-In `AGENTS.md` / `CLAUDE.md` Snippet
 
-Drop the snippet below into your project's `AGENTS.md` or `CLAUDE.md` so AI coding agents coordinate tasks and binary Unreal asset claims alongside human teammates:
+Paste this into your game repository's agent instructions so local AI coding agents coordinate tasks and binary locks with the team:
 
-````markdown
-## Task Board & Unreal Asset Coordination (`.boards/cards/`)
-
-- Task cards are stored one file per card at `.boards/cards/<ID>.json` (tab-indented JSON).
-- Before modifying any `.uasset` or `.umap` file, scan `.boards/cards/*.json` for cards whose `status` is `"todo"`, `"in_progress"`, or `"review"` to ensure none of your target asset paths appear in another active card's `claimedUassets`.
-- Claim work by creating or updating `.boards/cards/<ID>.json` with `"status": "in_progress"`, your agent identifier in `"assignee"`, the active branch in `"branch"`, and repo-relative forward-slash paths (e.g. `"Content/Characters/Hero/BP_PlayerCharacter.uasset"`) in `"claimedUassets"`.
-- Move `"status"` to `"review"` or `"done"` when finished so claimed binary assets are released for other contributors.
-````
+```markdown
+## Task Board & Binary Asset Claims (`.boards/cards/`)
+- Tasks and Unreal binary asset claims mirror locally in `.boards/cards/<ID>.json` (one UTF-8, tab-indented JSON file per card) and sync to `loreserver` shared metadata automatically when `lore-client-boards` is running.
+- Before modifying any `.uasset` or `.umap`, scan `.boards/cards/*.json` where `"status"` is not `"done"` to check `"claimedUassets"` for active claims.
+- Track active work by creating or updating `.boards/cards/<ID>.json` (`id`, `title`, `epic`, `status` in `todo|in_progress|review|done`, `assignee`, `branch`, `claimedUassets`, `notes` <= 4096 bytes, `updatedAt`).
+```
 
 ---
 

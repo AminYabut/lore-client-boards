@@ -1,6 +1,11 @@
+import { isTauri } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+
+import { ignoreWorkspacePaths } from '../../services/lore'
 import { invokeCommand } from '../../services/lore/core'
-import type { ApplicationMode } from '../../types'
-import { parseClaimedUassetsInput, type KodiakCard } from './kodiakBoardModel'
+import { repositoryPathKey } from '../../shared/lib'
+import type { ApplicationMode, LoreRepositoryNotification } from '../../types'
+import { parseClaimedUassetsInput, type KodiakBoardSyncResult, type KodiakCard } from './kodiakBoardModel'
 
 const browserDemoCardsByRepository = new Map<string, KodiakCard[]>()
 
@@ -102,4 +107,55 @@ export async function deleteKodiakCard(
     return
   }
   await invokeCommand<void>('kodiak_delete_card', { repositoryPath, cardId })
+}
+
+export async function syncKodiakCards(
+  applicationMode: ApplicationMode,
+  repositoryPath: string
+): Promise<KodiakBoardSyncResult> {
+  if (applicationMode === 'browser-demo') {
+    const cards = await listKodiakCards('browser-demo', repositoryPath)
+    return {
+      cards,
+      syncState: 'localOnly',
+      syncedAt: Date.now()
+    }
+  }
+  if (!repositoryPath.trim()) {
+    return {
+      cards: [],
+      syncState: 'localOnly',
+      syncedAt: Date.now()
+    }
+  }
+  return invokeCommand<KodiakBoardSyncResult>('kodiak_sync_cards', { repositoryPath })
+}
+
+export async function subscribeBoardRepositoryNotifications(
+  applicationMode: ApplicationMode,
+  repositoryPath: string,
+  onNotification: () => void
+): Promise<() => void> {
+  if (applicationMode !== 'tauri' || !isTauri() || !repositoryPath.trim()) {
+    return () => undefined
+  }
+  const targetKey = repositoryPathKey(repositoryPath)
+  const unlisten = await listen<LoreRepositoryNotification>('lore://repository-notification', (event) => {
+    if (repositoryPathKey(event.payload.repositoryPath) === targetKey) {
+      onNotification()
+    }
+  })
+  return () => {
+    unlisten()
+  }
+}
+
+export async function ignoreBoardDirectory(
+  applicationMode: ApplicationMode,
+  repositoryPath: string
+): Promise<string[]> {
+  if (applicationMode === 'browser-demo' || !repositoryPath.trim()) {
+    return []
+  }
+  return ignoreWorkspacePaths(repositoryPath, ['.boards'], false)
 }

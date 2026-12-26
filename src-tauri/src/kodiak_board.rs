@@ -1,21 +1,42 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use lore::interface::{
+    LoreArray, LoreEvent, LoreEventCallback, LoreGlobalArgs, LoreMetadataType, LoreString,
+};
+use lore::repository::{
+    LoreRepositoryMetadataClearArgs, LoreRepositoryMetadataGetArgs, LoreRepositoryMetadataSetArgs,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tauri::Manager;
 
 use crate::atomic_file::write_resolved_file_atomically;
 
 const KODIAK_DIR_NAME: &str = ".boards";
 const CARDS_DIR_NAME: &str = "cards";
+const BOARD_CARD_METADATA_PREFIX: &str = "boards.card.";
+const BOARD_TOMBSTONE_METADATA_PREFIX: &str = "boards.tombstone.";
+const PREFERENCES_FILE_NAME: &str = "client-preferences.json";
 const MAX_CARD_FILE_BYTES: u64 = 256 * 1024;
 const MAX_ID_LEN: usize = 64;
 const MAX_TITLE_LEN: usize = 240;
 const MAX_SHORT_FIELD_LEN: usize = 160;
-const MAX_NOTES_LEN: usize = 32 * 1024;
+const MAX_NOTES_LEN: usize = 4_096;
 const MAX_CLAIMED_UASSETS: usize = 256;
 const MAX_UASSET_PATH_LEN: usize = 512;
+
+static BOARD_OPERATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn lock_board_operations() -> std::sync::MutexGuard<'static, ()> {
+    BOARD_OPERATION_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,28 +91,339 @@ pub struct KodiakCard {
     pub updated_at: u64,
 }
 
-#[tauri::command]
-pub fn kodiak_list_cards(repository_path: String) -> Result<Vec<KodiakCard>, KodiakBoardError> {
-    let repo_root = resolve_repository_root(&repository_path)?;
-    list_cards_in_root(&repo_root)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KodiakSyncState {
+    Synced,
+    LocalOnly,
+    Offline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KodiakSyncResult {
+    pub cards: Vec<KodiakCard>,
+    pub sync_state: KodiakSyncState,
+    pub synced_at: u64,
+}
+
+trait BoardMetadataBackend {
+    fn is_configured(&self) -> bool;
+    fn fetch_entries(&mut self) -> Result<Vec<(String, String)>, String>;
+    fn apply_mutations(
+        &mut self,
+        sets: Vec<(String, String)>,
+        clears: Vec<String>,
+    ) -> Result<(), String>;
+}
+
+struct LoreBoardMetadataBackend {
+    repo_root: PathBuf,
+    remote_url: Option<String>,
+    identity: String,
+}
+
+impl LoreBoardMetadataBackend {
+    fn for_repository(app: Option<&tauri::AppHandle>, repo_root: &Path) -> Self {
+        let remote_url = read_repository_remote_url(repo_root);
+        let identity = if remote_url.is_some() {
+            read_bound_auth_user_id(app, repo_root)
+        } else {
+            String::new()
+        };
+        Self {
+            repo_root: repo_root.to_path_buf(),
+            remote_url,
+            identity,
+        }
+    }
+
+    fn global_args(&self) -> LoreGlobalArgs {
+        build_lore_global_args(&self.repo_root, self.identity.clone())
+    }
+}
+
+impl BoardMetadataBackend for LoreBoardMetadataBackend {
+    fn is_configured(&self) -> bool {
+        self.remote_url.is_some()
+    }
+
+    fn fetch_entries(&mut self) -> Result<Vec<(String, String)>, String> {
+        let globals = self.global_args();
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_for_cb = Arc::clone(&captured);
+        let callback: LoreEventCallback = Some(Box::new(move |event: &LoreEvent| {
+            if let Ok(value) = serde_json::to_value(event) {
+                if let Ok(mut list) = captured_for_cb.lock() {
+                    list.push(value);
+                }
+            }
+        }));
+
+        let status = lore::runtime().block_on(lore::repository::metadata_get(
+            globals,
+            LoreRepositoryMetadataGetArgs {
+                key: LoreString::default(),
+            },
+            callback,
+        ));
+        let events = captured
+            .lock()
+            .map_err(|_| "Board metadata event collector lock was poisoned".to_owned())?
+            .clone();
+        if status != 0 {
+            return Err(format_lore_failure("Read board metadata", status, &events));
+        }
+
+        let mut entries = Vec::new();
+        for event in &events {
+            if let Some(pair) = parse_board_metadata_event(event) {
+                entries.push(pair);
+            }
+        }
+        Ok(entries)
+    }
+
+    fn apply_mutations(
+        &mut self,
+        sets: Vec<(String, String)>,
+        clears: Vec<String>,
+    ) -> Result<(), String> {
+        if !sets.is_empty() {
+            let globals = self.global_args();
+            let count = sets.len();
+            let mut keys = Vec::with_capacity(count);
+            let mut values = Vec::with_capacity(count);
+            for (key, value) in sets {
+                keys.push(LoreString::from(key));
+                values.push(LoreString::from(value));
+            }
+            let formats = vec![LoreMetadataType::String; count];
+            let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let captured_for_cb = Arc::clone(&captured);
+            let callback: LoreEventCallback = Some(Box::new(move |event: &LoreEvent| {
+                if let Ok(value) = serde_json::to_value(event) {
+                    if let Ok(mut list) = captured_for_cb.lock() {
+                        list.push(value);
+                    }
+                }
+            }));
+
+            let status = lore::runtime().block_on(lore::repository::metadata_set(
+                globals,
+                LoreRepositoryMetadataSetArgs {
+                    keys: LoreArray::from_vec(keys),
+                    values: LoreArray::from_vec(values),
+                    formats: LoreArray::from_vec(formats),
+                },
+                callback,
+            ));
+            let events = captured
+                .lock()
+                .map_err(|_| "Board metadata event collector lock was poisoned".to_owned())?
+                .clone();
+            if status != 0 {
+                return Err(format_lore_failure("Write board metadata", status, &events));
+            }
+        }
+
+        // CRITICAL: Never pass an empty keys list to lore::repository::metadata_clear,
+        // because an empty list clears all user metadata on the repository.
+        if !clears.is_empty() {
+            let globals = self.global_args();
+            let keys = clears.into_iter().map(LoreString::from).collect::<Vec<_>>();
+            let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let captured_for_cb = Arc::clone(&captured);
+            let callback: LoreEventCallback = Some(Box::new(move |event: &LoreEvent| {
+                if let Ok(value) = serde_json::to_value(event) {
+                    if let Ok(mut list) = captured_for_cb.lock() {
+                        list.push(value);
+                    }
+                }
+            }));
+
+            let status = lore::runtime().block_on(lore::repository::metadata_clear(
+                globals,
+                LoreRepositoryMetadataClearArgs {
+                    keys: LoreArray::from_vec(keys),
+                },
+                callback,
+            ));
+            let events = captured
+                .lock()
+                .map_err(|_| "Board metadata event collector lock was poisoned".to_owned())?
+                .clone();
+            if status != 0 {
+                return Err(format_lore_failure("Clear board metadata", status, &events));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn format_lore_failure(action: &str, status: i32, events: &[Value]) -> String {
+    let detail = events
+        .iter()
+        .rev()
+        .find_map(|event| match event.get("tagName").and_then(Value::as_str) {
+            Some("complete") => event
+                .pointer("/data/error/message")
+                .and_then(Value::as_str)
+                .filter(|message| !message.trim().is_empty()),
+            Some("error") => event
+                .pointer("/data/errorInner")
+                .and_then(Value::as_str)
+                .filter(|message| !message.trim().is_empty()),
+            _ => None,
+        })
+        .unwrap_or("Lore Core did not return error details");
+    format!("{action} failed (status {status}): {detail}")
+}
+
+fn parse_board_metadata_event(event: &Value) -> Option<(String, String)> {
+    if event.get("tagName")?.as_str()? != "metadata" {
+        return None;
+    }
+    let data = event.get("data")?;
+    let key = data.get("key")?.as_str()?;
+    if !key.starts_with(BOARD_CARD_METADATA_PREFIX)
+        && !key.starts_with(BOARD_TOMBSTONE_METADATA_PREFIX)
+    {
+        return None;
+    }
+    let value = data.get("value")?;
+    let value_data = value.get("data")?;
+    let raw_value = match value.get("tagName").and_then(Value::as_str) {
+        Some("string") => value_data.as_str()?.to_owned(),
+        _ => {
+            if let Some(s) = value_data.as_str() {
+                s.to_owned()
+            } else if let Some(n) = value_data.as_u64() {
+                n.to_string()
+            } else if let Some(n) = value_data.as_i64() {
+                if n < 0 {
+                    return None;
+                }
+                n.to_string()
+            } else {
+                return None;
+            }
+        }
+    };
+    Some((key.to_owned(), raw_value))
 }
 
 #[tauri::command]
-pub fn kodiak_save_card(
+pub fn kodiak_list_cards(repository_path: String) -> Result<Vec<KodiakCard>, KodiakBoardError> {
+    let _guard = lock_board_operations();
+    let repo_root = resolve_repository_root(&repository_path)?;
+    load_and_promote_local_cards(&repo_root)
+}
+
+#[tauri::command]
+pub async fn kodiak_sync_cards(
+    app: tauri::AppHandle,
+    repository_path: String,
+) -> Result<KodiakSyncResult, KodiakBoardError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock_board_operations();
+        let repo_root = resolve_repository_root(&repository_path)?;
+        let mut backend = LoreBoardMetadataBackend::for_repository(Some(&app), &repo_root);
+        sync_cards_with_backend(&repo_root, &mut backend, current_epoch_millis())
+    })
+    .await
+    .map_err(|error| {
+        KodiakBoardError::new(
+            "kodiak_sync_join_failed",
+            format!("Board sync background task did not complete: {error}"),
+        )
+    })?
+}
+
+#[tauri::command]
+pub async fn kodiak_save_card(
+    app: tauri::AppHandle,
     repository_path: String,
     card: KodiakCard,
 ) -> Result<KodiakCard, KodiakBoardError> {
-    let repo_root = resolve_repository_root(&repository_path)?;
-    save_card_in_root(&repo_root, card)
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock_board_operations();
+        let repo_root = resolve_repository_root(&repository_path)?;
+        let id = validate_card_id(&card.id)?;
+        let existing_updated_at = read_existing_local_updated_at(&repo_root, &id);
+        let updated_at = current_epoch_millis()
+            .max(card.updated_at.saturating_add(1))
+            .max(existing_updated_at.saturating_add(1));
+        let saved = save_card_in_root_at(&repo_root, card, updated_at)?;
+
+        let mut backend = LoreBoardMetadataBackend::for_repository(Some(&app), &repo_root);
+        if backend.is_configured() {
+            if let Ok(payload) = serde_json::to_string(&saved) {
+                let sets = vec![(card_metadata_key(&saved.id), payload)];
+                let clears = vec![tombstone_metadata_key(&saved.id)];
+                if let Err(error) = backend.apply_mutations(sets, clears) {
+                    log::debug!(
+                        target: "lore_client_lib::board",
+                        "Best-effort remote save failed for card {}: {error}",
+                        saved.id
+                    );
+                }
+            }
+        }
+        Ok(saved)
+    })
+    .await
+    .map_err(|error| {
+        KodiakBoardError::new(
+            "kodiak_save_join_failed",
+            format!("Board save background task did not complete: {error}"),
+        )
+    })?
 }
 
 #[tauri::command]
-pub fn kodiak_delete_card(
+pub async fn kodiak_delete_card(
+    app: tauri::AppHandle,
     repository_path: String,
     card_id: String,
 ) -> Result<(), KodiakBoardError> {
-    let repo_root = resolve_repository_root(&repository_path)?;
-    delete_card_in_root(&repo_root, &card_id)
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock_board_operations();
+        let repo_root = resolve_repository_root(&repository_path)?;
+        let id = validate_card_id(&card_id)?;
+        let existing_updated_at = read_existing_local_updated_at(&repo_root, &id);
+        let deleted_at = current_epoch_millis().max(existing_updated_at.saturating_add(1));
+        delete_card_in_root(&repo_root, &id)?;
+
+        let mut backend = LoreBoardMetadataBackend::for_repository(Some(&app), &repo_root);
+        if backend.is_configured() {
+            let sets = vec![(tombstone_metadata_key(&id), deleted_at.to_string())];
+            let clears = vec![card_metadata_key(&id)];
+            if let Err(error) = backend.apply_mutations(sets, clears) {
+                log::debug!(
+                    target: "lore_client_lib::board",
+                    "Best-effort remote delete failed for card {id}: {error}"
+                );
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| {
+        KodiakBoardError::new(
+            "kodiak_delete_join_failed",
+            format!("Board delete background task did not complete: {error}"),
+        )
+    })?
+}
+
+fn card_metadata_key(card_id: &str) -> String {
+    format!("{BOARD_CARD_METADATA_PREFIX}{card_id}")
+}
+
+fn tombstone_metadata_key(card_id: &str) -> String {
+    format!("{BOARD_TOMBSTONE_METADATA_PREFIX}{card_id}")
 }
 
 fn current_epoch_millis() -> u64 {
@@ -101,6 +433,100 @@ fn current_epoch_millis() -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+fn display_path_without_windows_verbatim_prefix(path: &Path) -> String {
+    let display = path.to_string_lossy();
+    if let Some(unc_path) = display.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc_path}")
+    } else {
+        display
+            .strip_prefix(r"\\?\")
+            .unwrap_or(display.as_ref())
+            .to_owned()
+    }
+}
+
+fn build_lore_global_args(repo_root: &Path, identity: String) -> LoreGlobalArgs {
+    let clean_path = display_path_without_windows_verbatim_prefix(repo_root);
+    LoreGlobalArgs {
+        repository_path: clean_path.clone().into(),
+        working_directory: clean_path.into(),
+        identity: identity.into(),
+        store_keep_alive: 1,
+        store_keep_alive_seconds: 30,
+        ..Default::default()
+    }
+}
+
+fn read_repository_remote_url(repo_root: &Path) -> Option<String> {
+    let legacy_dir = repo_root.join(".urc");
+    let metadata_dir = if legacy_dir.is_dir() {
+        legacy_dir
+    } else {
+        repo_root.join(".lore")
+    };
+    let config_path = metadata_dir.join("config.toml");
+    let content = fs::read_to_string(&config_path).ok()?;
+    let document = content.parse::<toml_edit::DocumentMut>().ok()?;
+    let value = document.get("remote_url")?.as_str()?.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn read_bound_auth_user_id(app: Option<&tauri::AppHandle>, repo_root: &Path) -> String {
+    let Some(app) = app else {
+        return String::new();
+    };
+    let Ok(config_dir) = app.path().app_config_dir() else {
+        return String::new();
+    };
+    let preferences_path = config_dir.join(PREFERENCES_FILE_NAME);
+    let Ok(content) = fs::read_to_string(&preferences_path) else {
+        return String::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&content) else {
+        return String::new();
+    };
+    let Some(bindings) = parsed.get("authAccountBindings").and_then(Value::as_array) else {
+        return String::new();
+    };
+
+    let target_key = display_path_without_windows_verbatim_prefix(repo_root);
+    for binding in bindings {
+        let Some(raw_repo_path) = binding.get("repositoryPath").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(user_id) = binding.get("userId").and_then(Value::as_str) else {
+            continue;
+        };
+        let trimmed_user_id = user_id.trim();
+        if trimmed_user_id.is_empty() {
+            continue;
+        }
+        let candidate_path = Path::new(raw_repo_path);
+        let canonical =
+            fs::canonicalize(candidate_path).unwrap_or_else(|_| candidate_path.to_path_buf());
+        if display_path_without_windows_verbatim_prefix(&canonical) == target_key {
+            return trimmed_user_id.to_owned();
+        }
+    }
+    String::new()
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+fn normalize_loaded_notes(notes: &str) -> String {
+    let normalized = notes.replace("\r\n", "\n");
+    truncate_utf8_bytes(&normalized, MAX_NOTES_LEN)
 }
 
 fn resolve_repository_root(repository_path: &str) -> Result<PathBuf, KodiakBoardError> {
@@ -185,9 +611,9 @@ fn validate_card_id(raw_id: &str) -> Result<String, KodiakBoardError> {
             .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_')
     {
         return Err(KodiakBoardError::new(
-"kodiak_invalid_card_id",
-"Card ID must start with an ASCII letter or digit and contain only letters, digits, hyphens, or underscores",
-));
+            "kodiak_invalid_card_id",
+            "Card ID must start with an ASCII letter or digit and contain only letters, digits, hyphens, or underscores",
+        ));
     }
 
     let upper = id.to_ascii_uppercase();
@@ -325,6 +751,34 @@ fn sanitize_card_for_save(
     })
 }
 
+fn sanitize_remote_card(card: KodiakCard, expected_id: String) -> Option<KodiakCard> {
+    let trimmed_id = card.id.trim();
+    if !trimmed_id.is_empty() && trimmed_id != expected_id {
+        return None;
+    }
+    let title = validate_short_field(&card.title, "title", MAX_TITLE_LEN).ok()?;
+    if title.is_empty() {
+        return None;
+    }
+    let epic = card.epic.trim().to_owned();
+    let assignee = card.assignee.trim().to_owned();
+    let branch = card.branch.trim().to_owned();
+    let claimed_uassets = normalize_claimed_uassets(card.claimed_uassets).ok()?;
+    let notes = normalize_loaded_notes(&card.notes);
+
+    Some(KodiakCard {
+        id: expected_id,
+        title,
+        epic,
+        status: card.status,
+        assignee,
+        branch,
+        claimed_uassets,
+        notes,
+        updated_at: card.updated_at,
+    })
+}
+
 fn serialize_card_tab_json(card: &KodiakCard) -> Result<Vec<u8>, KodiakBoardError> {
     let mut buffer = Vec::with_capacity(512);
     let formatter = serde_json::ser::PrettyFormatter::with_indent(b"\t");
@@ -339,7 +793,66 @@ fn serialize_card_tab_json(card: &KodiakCard) -> Result<Vec<u8>, KodiakBoardErro
     Ok(buffer)
 }
 
-fn list_cards_in_root(repo_root: &Path) -> Result<Vec<KodiakCard>, KodiakBoardError> {
+fn write_card_file_atomically(card_path: &Path, card: &KodiakCard) -> Result<(), KodiakBoardError> {
+    ensure_not_symlink(card_path)?;
+    let payload = serialize_card_tab_json(card)?;
+    write_resolved_file_atomically(card_path, &payload).map_err(|error| {
+        KodiakBoardError::new(
+            "kodiak_card_write_failed",
+            format!("Failed to write card file {}: {error}", card_path.display()),
+        )
+    })?;
+
+    // Stamp filesystem mtime to match updated_at so a card written during sync
+    // is not mistaken for an external disk edit on the next poll.
+    if card.updated_at > 0 {
+        if let Some(target_time) = UNIX_EPOCH.checked_add(Duration::from_millis(card.updated_at)) {
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(card_path) {
+                let _ = file.set_modified(target_time);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_existing_local_updated_at(repo_root: &Path, card_id: &str) -> u64 {
+    let Ok(cards_dir) = resolve_cards_dir(repo_root, false) else {
+        return 0;
+    };
+    let card_path = cards_dir.join(format!("{card_id}.json"));
+    let Ok(metadata) = fs::symlink_metadata(&card_path) else {
+        return 0;
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_CARD_FILE_BYTES
+    {
+        return 0;
+    }
+    let mtime_ms = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis().try_into().unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let json_updated_at = fs::read_to_string(&card_path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<KodiakCard>(&content).ok())
+        .map(|card| card.updated_at)
+        .unwrap_or(0);
+    mtime_ms.max(json_updated_at)
+}
+
+fn sort_cards(cards: &mut [KodiakCard]) {
+    cards.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+}
+
+fn load_and_promote_local_cards(repo_root: &Path) -> Result<Vec<KodiakCard>, KodiakBoardError> {
     let cards_dir = resolve_cards_dir(repo_root, false)?;
     if !cards_dir.exists() {
         return Ok(Vec::new());
@@ -394,6 +907,13 @@ fn list_cards_in_root(repo_root: &Path) -> Result<Vec<KodiakCard>, KodiakBoardEr
             ));
         }
 
+        let file_mtime_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis().try_into().unwrap_or(u64::MAX))
+            .unwrap_or(0);
+
         let stem = &name[..name.len() - ".json".len()];
         let expected_id = validate_card_id(stem)?;
         let content = fs::read_to_string(&path).map_err(|error| {
@@ -416,38 +936,182 @@ fn list_cards_in_root(repo_root: &Path) -> Result<Vec<KodiakCard>, KodiakBoardEr
             return Err(KodiakBoardError::new(
                 "kodiak_card_id_mismatch",
                 format!(
-"Card file {name} contains mismatched id '{trimmed_id}' (expected '{expected_id}')"
-),
+                    "Card file {name} contains mismatched id '{trimmed_id}' (expected '{expected_id}')"
+                ),
             ));
         } else {
             card.id = expected_id;
         }
         card.claimed_uassets = normalize_claimed_uassets(card.claimed_uassets)?;
+        card.notes = normalize_loaded_notes(&card.notes);
+
+        if file_mtime_ms > card.updated_at {
+            card.updated_at = file_mtime_ms;
+            write_card_file_atomically(&path, &card)?;
+        }
+
         cards.push(card);
     }
 
-    cards.sort_by(|left, right| {
-        right
-            .updated_at
-            .cmp(&left.updated_at)
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    sort_cards(&mut cards);
     Ok(cards)
 }
 
-fn save_card_in_root(repo_root: &Path, card: KodiakCard) -> Result<KodiakCard, KodiakBoardError> {
-    let cards_dir = resolve_cards_dir(repo_root, true)?;
-    let sanitized = sanitize_card_for_save(card, current_epoch_millis())?;
-    let card_path = cards_dir.join(format!("{}.json", sanitized.id));
-    ensure_not_symlink(&card_path)?;
+fn sync_cards_with_backend(
+    repo_root: &Path,
+    backend: &mut dyn BoardMetadataBackend,
+    now_ms: u64,
+) -> Result<KodiakSyncResult, KodiakBoardError> {
+    let mut local_list = load_and_promote_local_cards(repo_root)?;
+    if !backend.is_configured() {
+        sort_cards(&mut local_list);
+        return Ok(KodiakSyncResult {
+            cards: local_list,
+            sync_state: KodiakSyncState::LocalOnly,
+            synced_at: now_ms,
+        });
+    }
 
-    let payload = serialize_card_tab_json(&sanitized)?;
-    write_resolved_file_atomically(&card_path, &payload).map_err(|error| {
-        KodiakBoardError::new(
-            "kodiak_card_write_failed",
-            format!("Failed to write card file {}: {error}", card_path.display()),
-        )
-    })?;
+    let remote_entries = match backend.fetch_entries() {
+        Ok(entries) => entries,
+        Err(error) => {
+            log::debug!(
+                target: "lore_client_lib::board",
+                "Falling back to local board cards because remote fetch failed: {error}"
+            );
+            sort_cards(&mut local_list);
+            return Ok(KodiakSyncResult {
+                cards: local_list,
+                sync_state: KodiakSyncState::Offline,
+                synced_at: now_ms,
+            });
+        }
+    };
+
+    let local_map = local_list
+        .into_iter()
+        .map(|card| (card.id.clone(), card))
+        .collect::<HashMap<_, _>>();
+    let mut remote_cards = HashMap::<String, KodiakCard>::new();
+    let mut remote_tombstones = HashMap::<String, u64>::new();
+
+    for (key, value) in remote_entries {
+        if let Some(raw_id) = key.strip_prefix(BOARD_CARD_METADATA_PREFIX) {
+            let Ok(valid_id) = validate_card_id(raw_id) else {
+                continue;
+            };
+            if let Ok(parsed) = serde_json::from_str::<KodiakCard>(&value) {
+                if let Some(sanitized) = sanitize_remote_card(parsed, valid_id.clone()) {
+                    remote_cards.insert(valid_id, sanitized);
+                }
+            }
+        } else if let Some(raw_id) = key.strip_prefix(BOARD_TOMBSTONE_METADATA_PREFIX) {
+            let Ok(valid_id) = validate_card_id(raw_id) else {
+                continue;
+            };
+            if let Ok(timestamp) = value.trim().parse::<u64>() {
+                remote_tombstones.insert(valid_id, timestamp);
+            }
+        }
+    }
+
+    let mut all_ids = BTreeSet::<String>::new();
+    all_ids.extend(local_map.keys().cloned());
+    all_ids.extend(remote_cards.keys().cloned());
+    all_ids.extend(remote_tombstones.keys().cloned());
+
+    let mut sets = Vec::<(String, String)>::new();
+    let mut clears = Vec::<String>::new();
+    let mut final_cards = Vec::<KodiakCard>::new();
+
+    for id in all_ids {
+        let local_card = local_map.get(&id);
+        let remote_card = remote_cards.get(&id);
+        let tombstone_ts = remote_tombstones.get(&id).copied();
+
+        let tombstone_wins = tombstone_ts.is_some_and(|t_ts| {
+            remote_card.is_none_or(|rc| t_ts >= rc.updated_at)
+                && local_card.is_none_or(|lc| t_ts >= lc.updated_at)
+        });
+
+        if tombstone_wins {
+            if local_card.is_some() {
+                delete_card_in_root(repo_root, &id)?;
+            }
+            if remote_card.is_some() {
+                clears.push(card_metadata_key(&id));
+            }
+            continue;
+        }
+
+        if let Some(lc) = local_card {
+            if remote_card.is_none_or(|rc| lc.updated_at > rc.updated_at) {
+                let payload = serde_json::to_string(lc).map_err(|error| {
+                    KodiakBoardError::new(
+                        "kodiak_card_serialize_failed",
+                        format!("Failed to serialize card {}: {error}", lc.id),
+                    )
+                })?;
+                sets.push((card_metadata_key(&id), payload));
+                if tombstone_ts.is_some() {
+                    clears.push(tombstone_metadata_key(&id));
+                }
+                final_cards.push(lc.clone());
+                continue;
+            }
+        }
+
+        if let Some(rc) = remote_card {
+            if local_card != Some(rc) {
+                let cards_dir = resolve_cards_dir(repo_root, true)?;
+                let card_path = cards_dir.join(format!("{}.json", rc.id));
+                write_card_file_atomically(&card_path, rc)?;
+            }
+            if tombstone_ts.is_some() {
+                clears.push(tombstone_metadata_key(&id));
+            }
+            final_cards.push(rc.clone());
+        }
+    }
+
+    let sync_state = match backend.apply_mutations(sets, clears) {
+        Ok(()) => KodiakSyncState::Synced,
+        Err(error) => {
+            log::debug!(
+                target: "lore_client_lib::board",
+                "Failed to push reconciled board metadata; reporting offline state: {error}"
+            );
+            KodiakSyncState::Offline
+        }
+    };
+
+    sort_cards(&mut final_cards);
+    Ok(KodiakSyncResult {
+        cards: final_cards,
+        sync_state,
+        synced_at: now_ms,
+    })
+}
+
+#[cfg(test)]
+fn list_cards_in_root(repo_root: &Path) -> Result<Vec<KodiakCard>, KodiakBoardError> {
+    load_and_promote_local_cards(repo_root)
+}
+
+#[cfg(test)]
+fn save_card_in_root(repo_root: &Path, card: KodiakCard) -> Result<KodiakCard, KodiakBoardError> {
+    save_card_in_root_at(repo_root, card, current_epoch_millis())
+}
+
+fn save_card_in_root_at(
+    repo_root: &Path,
+    card: KodiakCard,
+    updated_at: u64,
+) -> Result<KodiakCard, KodiakBoardError> {
+    let cards_dir = resolve_cards_dir(repo_root, true)?;
+    let sanitized = sanitize_card_for_save(card, updated_at)?;
+    let card_path = cards_dir.join(format!("{}.json", sanitized.id));
+    write_card_file_atomically(&card_path, &sanitized)?;
     Ok(sanitized)
 }
 
@@ -473,6 +1137,77 @@ fn delete_card_in_root(repo_root: &Path, card_id: &str) -> Result<(), KodiakBoar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct InMemoryBoardMetadataBackend {
+        configured: bool,
+        fail_fetch: bool,
+        fail_mutations: bool,
+        entries: HashMap<String, String>,
+        mutation_calls: usize,
+        last_sets: Vec<(String, String)>,
+        last_clears: Vec<String>,
+    }
+
+    impl InMemoryBoardMetadataBackend {
+        fn configured() -> Self {
+            Self {
+                configured: true,
+                fail_fetch: false,
+                fail_mutations: false,
+                entries: HashMap::new(),
+                mutation_calls: 0,
+                last_sets: Vec::new(),
+                last_clears: Vec::new(),
+            }
+        }
+
+        fn unconfigured() -> Self {
+            Self {
+                configured: false,
+                ..Self::configured()
+            }
+        }
+    }
+
+    impl BoardMetadataBackend for InMemoryBoardMetadataBackend {
+        fn is_configured(&self) -> bool {
+            self.configured
+        }
+
+        fn fetch_entries(&mut self) -> Result<Vec<(String, String)>, String> {
+            if self.fail_fetch {
+                return Err("network unreachable".to_owned());
+            }
+            Ok(self
+                .entries
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
+        }
+
+        fn apply_mutations(
+            &mut self,
+            sets: Vec<(String, String)>,
+            clears: Vec<String>,
+        ) -> Result<(), String> {
+            if sets.is_empty() && clears.is_empty() {
+                return Ok(());
+            }
+            self.mutation_calls += 1;
+            self.last_sets = sets.clone();
+            self.last_clears = clears.clone();
+            if self.fail_mutations {
+                return Err("server rejected write".to_owned());
+            }
+            for key in clears {
+                self.entries.remove(&key);
+            }
+            for (key, value) in sets {
+                self.entries.insert(key, value);
+            }
+            Ok(())
+        }
+    }
 
     fn create_test_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("tempdir should be created");
@@ -545,10 +1280,10 @@ mod tests {
         fs::create_dir_all(&cards_dir).unwrap();
 
         fs::write(
-cards_dir.join("TASK-042.json"),
-"{\n\t\"id\": \"TASK-042\",\n\t\"title\": \"Adjust post-process exposure curve\",\n\t\"status\": \"in-progress\",\n\t\"claimedUassets\": [\"Content/Effects/PP_GlobalExposure.uasset\"]\n}\n",
-)
-.unwrap();
+            cards_dir.join("TASK-042.json"),
+            "{\n\t\"id\": \"TASK-042\",\n\t\"title\": \"Adjust post-process exposure curve\",\n\t\"status\": \"in-progress\",\n\t\"claimedUassets\": [\"Content/Effects/PP_GlobalExposure.uasset\"]\n}\n",
+        )
+        .unwrap();
         fs::write(
             cards_dir.join(".TASK-042.json.lore-client-999-1.tmp"),
             "{broken temporary payload",
@@ -559,6 +1294,7 @@ cards_dir.join("TASK-042.json"),
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].id, "TASK-042");
         assert_eq!(cards[0].status, KodiakCardStatus::InProgress);
+        assert_eq!(cards[0].updated_at > 0, true);
         assert_eq!(
             cards[0].claimed_uassets,
             vec!["Content/Effects/PP_GlobalExposure.uasset"]
@@ -599,5 +1335,200 @@ cards_dir.join("TASK-042.json"),
         assert!(!repo.path().join(".boards/cards/TASK-009.json").exists());
 
         delete_card_in_root(repo.path(), "TASK-009").expect("second delete should be idempotent");
+    }
+
+    #[test]
+    fn sync_reconciles_cards_with_last_write_wins() {
+        let repo = create_test_repo();
+        let local_wins = save_card_in_root_at(
+            repo.path(),
+            KodiakCard {
+                title: "Local newer edit".to_owned(),
+                ..sample_card("TASK-001")
+            },
+            5_000,
+        )
+        .unwrap();
+        save_card_in_root_at(
+            repo.path(),
+            KodiakCard {
+                title: "Local stale edit".to_owned(),
+                ..sample_card("TASK-002")
+            },
+            2_000,
+        )
+        .unwrap();
+
+        let remote_stale_001 = KodiakCard {
+            title: "Remote stale edit".to_owned(),
+            ..local_wins.clone()
+        };
+        let remote_stale_001 = KodiakCard {
+            updated_at: 3_000,
+            ..remote_stale_001
+        };
+        let remote_newer_002 = KodiakCard {
+            title: "Remote newer edit".to_owned(),
+            updated_at: 6_000,
+            ..sample_card("TASK-002")
+        };
+        let remote_only_003 = KodiakCard {
+            title: "Remote only card".to_owned(),
+            updated_at: 4_000,
+            ..sample_card("TASK-003")
+        };
+
+        let mut backend = InMemoryBoardMetadataBackend::configured();
+        backend.entries.insert(
+            card_metadata_key("TASK-001"),
+            serde_json::to_string(&remote_stale_001).unwrap(),
+        );
+        backend
+            .entries
+            .insert(tombstone_metadata_key("TASK-001"), "1000".to_owned());
+        backend.entries.insert(
+            card_metadata_key("TASK-002"),
+            serde_json::to_string(&remote_newer_002).unwrap(),
+        );
+        backend.entries.insert(
+            card_metadata_key("TASK-003"),
+            serde_json::to_string(&remote_only_003).unwrap(),
+        );
+
+        let result = sync_cards_with_backend(repo.path(), &mut backend, 9_000).unwrap();
+        assert_eq!(result.sync_state, KodiakSyncState::Synced);
+        assert_eq!(result.synced_at, 9_000);
+        assert_eq!(
+            result
+                .cards
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["TASK-002", "TASK-001", "TASK-003"]
+        );
+        assert_eq!(result.cards[0].title, "Remote newer edit");
+        assert_eq!(result.cards[1].title, "Local newer edit");
+        assert_eq!(result.cards[2].title, "Remote only card");
+
+        assert!(
+            !backend
+                .entries
+                .contains_key(&tombstone_metadata_key("TASK-001")),
+            "older tombstone should be cleared when newer local card wins"
+        );
+        let pushed_001: KodiakCard =
+            serde_json::from_str(backend.entries.get(&card_metadata_key("TASK-001")).unwrap())
+                .unwrap();
+        assert_eq!(pushed_001.title, "Local newer edit");
+        assert_eq!(pushed_001.updated_at, 5_000);
+
+        let disk_002: KodiakCard = serde_json::from_str(
+            &fs::read_to_string(repo.path().join(".boards/cards/TASK-002.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disk_002.title, "Remote newer edit");
+        assert_eq!(disk_002.updated_at, 6_000);
+        assert!(repo.path().join(".boards/cards/TASK-003.json").exists());
+
+        // A second immediate sync must perform zero redundant remote writes because mtime matches updatedAt.
+        let calls_before = backend.mutation_calls;
+        let second = sync_cards_with_backend(repo.path(), &mut backend, 9_100).unwrap();
+        assert_eq!(second.sync_state, KodiakSyncState::Synced);
+        assert_eq!(backend.mutation_calls, calls_before);
+    }
+
+    #[test]
+    fn sync_tombstone_deletes_stale_local_card_file() {
+        let repo = create_test_repo();
+        save_card_in_root_at(repo.path(), sample_card("TASK-005"), 1_000).unwrap();
+        let card_path = repo.path().join(".boards/cards/TASK-005.json");
+        assert!(card_path.exists());
+
+        let mut backend = InMemoryBoardMetadataBackend::configured();
+        backend
+            .entries
+            .insert(tombstone_metadata_key("TASK-005"), "2000".to_owned());
+
+        let result = sync_cards_with_backend(repo.path(), &mut backend, 3_000).unwrap();
+        assert_eq!(result.sync_state, KodiakSyncState::Synced);
+        assert!(result.cards.is_empty());
+        assert!(!card_path.exists());
+    }
+
+    #[test]
+    fn sync_promotes_external_agent_mtime_when_newer_than_json_updated_at() {
+        let repo = create_test_repo();
+        let cards_dir = repo.path().join(".boards/cards");
+        fs::create_dir_all(&cards_dir).unwrap();
+        let card_path = cards_dir.join("TASK-007.json");
+        fs::write(
+            &card_path,
+            "{\n  \"id\": \"TASK-007\",\n  \"title\": \"Agent updated title\",\n  \"status\": \"in_progress\",\n  \"updatedAt\": 1000\n}\n",
+        )
+        .unwrap();
+        let agent_time = UNIX_EPOCH + Duration::from_millis(5_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&card_path)
+            .unwrap()
+            .set_modified(agent_time)
+            .unwrap();
+
+        let remote_card = KodiakCard {
+            id: "TASK-007".to_owned(),
+            title: "Older remote title".to_owned(),
+            epic: String::new(),
+            status: KodiakCardStatus::Todo,
+            assignee: String::new(),
+            branch: String::new(),
+            claimed_uassets: Vec::new(),
+            notes: String::new(),
+            updated_at: 2_000,
+        };
+
+        let mut backend = InMemoryBoardMetadataBackend::configured();
+        backend.entries.insert(
+            card_metadata_key("TASK-007"),
+            serde_json::to_string(&remote_card).unwrap(),
+        );
+
+        let result = sync_cards_with_backend(repo.path(), &mut backend, 6_000).unwrap();
+        assert_eq!(result.sync_state, KodiakSyncState::Synced);
+        assert_eq!(result.cards.len(), 1);
+        assert_eq!(result.cards[0].title, "Agent updated title");
+        assert_eq!(result.cards[0].updated_at, 5_000);
+
+        let raw_disk = fs::read_to_string(&card_path).unwrap();
+        assert!(raw_disk.contains("\n\t\"updatedAt\": 5000\n"));
+        assert!(!raw_disk.contains("\n  \""));
+
+        let remote_after: KodiakCard =
+            serde_json::from_str(backend.entries.get(&card_metadata_key("TASK-007")).unwrap())
+                .unwrap();
+        assert_eq!(remote_after.title, "Agent updated title");
+        assert_eq!(remote_after.updated_at, 5_000);
+    }
+
+    #[test]
+    fn sync_falls_back_gracefully_when_offline_or_local_only() {
+        let repo = create_test_repo();
+        let saved = save_card_in_root_at(repo.path(), sample_card("TASK-010"), 4_000).unwrap();
+
+        let mut unconfigured = InMemoryBoardMetadataBackend::unconfigured();
+        let local_only = sync_cards_with_backend(repo.path(), &mut unconfigured, 5_000).unwrap();
+        assert_eq!(local_only.sync_state, KodiakSyncState::LocalOnly);
+        assert_eq!(local_only.cards, vec![saved.clone()]);
+
+        let mut offline_fetch = InMemoryBoardMetadataBackend::configured();
+        offline_fetch.fail_fetch = true;
+        let offline = sync_cards_with_backend(repo.path(), &mut offline_fetch, 5_100).unwrap();
+        assert_eq!(offline.sync_state, KodiakSyncState::Offline);
+        assert_eq!(offline.cards, vec![saved.clone()]);
+
+        let mut offline_write = InMemoryBoardMetadataBackend::configured();
+        offline_write.fail_mutations = true;
+        let offline_push = sync_cards_with_backend(repo.path(), &mut offline_write, 5_200).unwrap();
+        assert_eq!(offline_push.sync_state, KodiakSyncState::Offline);
+        assert_eq!(offline_push.cards, vec![saved]);
     }
 }

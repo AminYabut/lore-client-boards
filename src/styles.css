@@ -14653,6 +14653,69 @@ html[data-theme='light'] ::-webkit-scrollbar-thumb {
   gap: 6px;
 }
 
+.kodiak-board__sync-pill {
+  display: inline-flex;
+  height: 24px;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg-subtle);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.kodiak-board__sync-pill > i {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.kodiak-board__sync-pill.is-synced {
+  border-color: var(--success-border);
+  background: var(--success-surface);
+  color: var(--success);
+}
+
+.kodiak-board__sync-pill.is-synced > i {
+  background: var(--success);
+}
+
+.kodiak-board__sync-pill.is-syncing {
+  border-color: var(--accent-border);
+  background: var(--accent-surface);
+  color: var(--accent);
+}
+
+.kodiak-board__sync-pill.is-syncing > i {
+  background: var(--accent-solid);
+}
+
+.kodiak-board__sync-pill.is-offline {
+  border-color: var(--warning-border);
+  background: var(--warning-surface);
+  color: var(--warning);
+}
+
+.kodiak-board__sync-pill.is-offline > i {
+  background: var(--warning);
+}
+
+.kodiak-board__sync-pill.is-local {
+  border-color: var(--line);
+  background: var(--bg-subtle);
+  color: var(--muted);
+}
+
+.kodiak-board__ignore-btn {
+  white-space: nowrap;
+}
+
 .kodiak-board__actions .local-changes__refresh {
   width: 28px;
   height: 28px;

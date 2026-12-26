@@ -1886,7 +1886,18 @@ const enUSStatic = {
   kodiakBoardInvalidAssetPath: 'Invalid repository-relative asset path: {{path}}',
   kodiakBoardDeleteCard: 'Delete',
   kodiakBoardCancel: 'Cancel',
-  kodiakBoardSaveCard: 'Save Card'
+  kodiakBoardSaveCard: 'Save Card',
+  kodiakBoardSyncStateSynced: 'Synced',
+  kodiakBoardSyncStateSyncing: 'Syncing…',
+  kodiakBoardSyncStateLocal: 'Local',
+  kodiakBoardSyncStateOffline: 'Offline',
+  kodiakBoardSyncHintSynced: 'Cards are synced with Lore repository metadata and mirrored in .boards/cards/',
+  kodiakBoardSyncHintLocal: 'Stored locally in .boards/cards/ (configure a Lore remote to sync with collaborators)',
+  kodiakBoardSyncHintOffline:
+    'Working offline from .boards/cards/; changes will sync when the Lore server is reachable',
+  kodiakBoardIgnoreDirectory: 'Ignore .boards/',
+  kodiakBoardIgnoreDirectoryHint: 'Add /.boards to .loreignore so task cards do not clutter Changes',
+  kodiakBoardIgnoreDirectoryDone: 'Added .boards/ to .loreignore'
 } as const
 
 export default enUSStatic

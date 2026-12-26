@@ -9,6 +9,7 @@ export {
   extractAssigneeFromIdentity,
   filterAndGroupKodiakCards,
   findInvalidKodiakAssetPaths,
+  hasUnignoredBoardChanges,
   isKodiakCardStatus,
   isValidKodiakCardId,
   nextKodiakCardId,
@@ -17,6 +18,8 @@ export {
   statusLabelKey,
   type KodiakAssetDiagnostic,
   type KodiakBoardGroupedCards,
+  type KodiakBoardSyncResult,
+  type KodiakBoardSyncState,
   type KodiakCard,
   type KodiakCardDraft,
   type KodiakCardStatus

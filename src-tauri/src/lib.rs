@@ -198,6 +198,7 @@ pub fn run() {
             lore_adapter::operations::lore_open_workspace,
             lore_adapter::operations::lore_reveal_workspace_file,
             kodiak_board::kodiak_list_cards,
+            kodiak_board::kodiak_sync_cards,
             kodiak_board::kodiak_save_card,
             kodiak_board::kodiak_delete_card,
         ])

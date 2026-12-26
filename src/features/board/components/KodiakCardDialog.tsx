@@ -290,6 +290,7 @@ export function KodiakCardDialog({
               disabled={busy}
               onChange={(event) => setDraft((current) => ({ ...current, notes: event.target.value }))}
               placeholder={t('kodiakBoardFieldNotesPlaceholder')}
+              maxLength={4096}
               rows={4}
             />
           </label>

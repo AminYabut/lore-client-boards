@@ -1756,7 +1756,17 @@ const zhCNStatic = {
   kodiakBoardInvalidAssetPath: '无效的仓库相对资产路径：{{path}}',
   kodiakBoardDeleteCard: '删除',
   kodiakBoardCancel: '取消',
-  kodiakBoardSaveCard: '保存卡片'
+  kodiakBoardSaveCard: '保存卡片',
+  kodiakBoardSyncStateSynced: '已同步',
+  kodiakBoardSyncStateSyncing: '同步中…',
+  kodiakBoardSyncStateLocal: '仅本地',
+  kodiakBoardSyncStateOffline: '离线',
+  kodiakBoardSyncHintSynced: '卡片已与 Lore 仓库元数据同步，并镜像保存在 .boards/cards/',
+  kodiakBoardSyncHintLocal: '仅保存在本地 .boards/cards/（配置 Lore 远端后可与协作者自动同步）',
+  kodiakBoardSyncHintOffline: '当前离线使用本地 .boards/cards/；连接 Lore 服务器后将自动同步',
+  kodiakBoardIgnoreDirectory: '忽略 .boards/',
+  kodiakBoardIgnoreDirectoryHint: '将 /.boards 添加到 .loreignore，避免任务卡片出现在「变更」列表',
+  kodiakBoardIgnoreDirectoryDone: '已将 .boards/ 添加到 .loreignore'
 } as const
 
 export default zhCNStatic

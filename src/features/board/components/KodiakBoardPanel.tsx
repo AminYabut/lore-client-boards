@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
+  EyeOff,
   GitBranch,
   Kanban,
   Lock,
@@ -27,13 +28,21 @@ import {
   collectModifiedUnrealAssets,
   extractAssigneeFromIdentity,
   filterAndGroupKodiakCards,
+  hasUnignoredBoardChanges,
   nextKodiakCardId,
   statusLabelKey,
+  type KodiakBoardSyncState,
   type KodiakCard,
   type KodiakCardDraft,
   type KodiakCardStatus
 } from '../kodiakBoardModel'
-import { deleteKodiakCard, listKodiakCards, saveKodiakCard } from '../kodiakBoardService'
+import {
+  deleteKodiakCard,
+  ignoreBoardDirectory,
+  saveKodiakCard,
+  subscribeBoardRepositoryNotifications,
+  syncKodiakCards
+} from '../kodiakBoardService'
 import { KodiakCardDialog } from './KodiakCardDialog'
 
 export interface KodiakBoardPanelProps {
@@ -49,6 +58,7 @@ export interface KodiakBoardPanelProps {
   lockAvailable: boolean
   onAcquireFileLocks: (paths: string[]) => Promise<boolean>
   onRevealChange: (changeId: string) => void
+  onRefreshWorkspace?: () => Promise<unknown> | void
   onNotify: AppNotify
 }
 
@@ -71,6 +81,7 @@ export function KodiakBoardPanel({
   lockAvailable,
   onAcquireFileLocks,
   onRevealChange,
+  onRefreshWorkspace,
   onNotify
 }: KodiakBoardPanelProps) {
   const { t } = useTranslation()
@@ -78,6 +89,8 @@ export function KodiakBoardPanel({
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
+  const [syncState, setSyncState] = useState<KodiakBoardSyncState>('localOnly')
+  const [ignoringDirectory, setIgnoringDirectory] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [epicFilter, setEpicFilter] = useState('')
   const [currentBranchOnly, setCurrentBranchOnly] = useState(false)
@@ -89,55 +102,76 @@ export function KodiakBoardPanel({
 
   const requestGenerationRef = useRef(0)
   const editorSequenceRef = useRef(0)
+  const inFlightSyncRef = useRef(false)
+  const mutationBusyRef = useRef(false)
 
   useAdjustFromProps(`${applicationMode}|${repositoryPath}`, () => {
     setLoading(true)
     setRefreshing(false)
     setLoadError(null)
+    setSyncState('localOnly')
   })
 
-  const refreshCardsInBackground = useCallback(() => {
-    const generation = ++requestGenerationRef.current
-    setRefreshing(true)
+  const triggerBackgroundSync = useCallback(
+    (manual = false) => {
+      if (inFlightSyncRef.current || (!manual && mutationBusyRef.current)) {
+        return
+      }
+      const generation = ++requestGenerationRef.current
+      inFlightSyncRef.current = true
+      setRefreshing(true)
 
-    void listKodiakCards(applicationMode, repositoryPath)
-      .then(
-        (loaded) => {
-          if (requestGenerationRef.current !== generation) return
-          setCards(loaded)
-          setLoadError(null)
-        },
-        (error: unknown) => {
-          if (requestGenerationRef.current !== generation) return
-          const message = readErrorMessage(error)
-          setLoadError(message)
-          onNotify(t('kodiakBoardUnableToLoad'), message, 'warning')
-        }
-      )
-      .finally(() => {
-        if (requestGenerationRef.current === generation) {
-          setLoading(false)
-          setRefreshing(false)
-        }
-      })
-  }, [applicationMode, onNotify, repositoryPath, t])
+      void syncKodiakCards(applicationMode, repositoryPath)
+        .then(
+          (result) => {
+            if (requestGenerationRef.current !== generation) return
+            setCards(result.cards)
+            setSyncState(result.syncState)
+            setLoadError(null)
+          },
+          (error: unknown) => {
+            if (requestGenerationRef.current !== generation) return
+            const message = readErrorMessage(error)
+            setLoadError(message)
+            if (manual) {
+              onNotify(t('kodiakBoardUnableToLoad'), message, 'warning')
+            }
+          }
+        )
+        .finally(() => {
+          inFlightSyncRef.current = false
+          if (requestGenerationRef.current === generation) {
+            setLoading(false)
+            setRefreshing(false)
+          }
+        })
+    },
+    [applicationMode, onNotify, repositoryPath, t]
+  )
 
   useEffect(() => {
+    let disposed = false
     const generation = ++requestGenerationRef.current
-    void listKodiakCards(applicationMode, repositoryPath)
+    inFlightSyncRef.current = true
+
+    void syncKodiakCards(applicationMode, repositoryPath)
       .then(
-        (loaded) => {
-          if (requestGenerationRef.current !== generation) return
-          setCards(loaded)
+        (result) => {
+          if (disposed || requestGenerationRef.current !== generation) return
+          setCards(result.cards)
+          setSyncState(result.syncState)
           setLoadError(null)
         },
         (error: unknown) => {
-          if (requestGenerationRef.current !== generation) return
+          if (disposed || requestGenerationRef.current !== generation) return
           setLoadError(readErrorMessage(error))
         }
       )
       .finally(() => {
         if (requestGenerationRef.current === generation) {
+          inFlightSyncRef.current = false
+        }
+        if (!disposed && requestGenerationRef.current === generation) {
           setLoading(false)
           setRefreshing(false)
         }
@@ -145,34 +179,77 @@ export function KodiakBoardPanel({
 
     if (applicationMode !== 'tauri' || !repositoryPath.trim()) {
       return () => {
+        disposed = true
         requestGenerationRef.current += 1
+        inFlightSyncRef.current = false
       }
     }
 
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        triggerBackgroundSync(false)
+      }
+    }, 8_000)
+
     const refreshOnFocus = () => {
-      refreshCardsInBackground()
+      triggerBackgroundSync(false)
     }
     const refreshOnVisibility = () => {
       if (document.visibilityState === 'visible') {
-        refreshCardsInBackground()
+        triggerBackgroundSync(false)
       }
     }
+
+    let unlistenNotifications: (() => void) | null = null
+    void subscribeBoardRepositoryNotifications(applicationMode, repositoryPath, () => {
+      triggerBackgroundSync(false)
+    }).then(
+      (cleanup) => {
+        if (disposed) {
+          cleanup()
+        } else {
+          unlistenNotifications = cleanup
+        }
+      },
+      () => undefined
+    )
 
     window.addEventListener('focus', refreshOnFocus)
     document.addEventListener('visibilitychange', refreshOnVisibility)
     return () => {
+      disposed = true
       requestGenerationRef.current += 1
+      inFlightSyncRef.current = false
+      window.clearInterval(intervalId)
       window.removeEventListener('focus', refreshOnFocus)
       document.removeEventListener('visibilitychange', refreshOnVisibility)
+      unlistenNotifications?.()
     }
-  }, [applicationMode, refreshCardsInBackground, repositoryPath])
+  }, [applicationMode, repositoryPath, triggerBackgroundSync])
 
   const epics = useMemo(() => collectBoardEpics(cards), [cards])
   const modifiedUnrealAssets = useMemo(() => collectModifiedUnrealAssets(changes), [changes])
+  const showIgnoreBoardButton = useMemo(() => hasUnignoredBoardChanges(changes), [changes])
   const groupedCards = useMemo(
     () => filterAndGroupKodiakCards(cards, searchQuery, epicFilter, currentBranchOnly, currentBranch),
     [cards, currentBranch, currentBranchOnly, epicFilter, searchQuery]
   )
+
+  const syncVisualState = loading || refreshing ? 'syncing' : syncState === 'localOnly' ? 'local' : syncState
+  const syncLabel =
+    syncVisualState === 'syncing'
+      ? t('kodiakBoardSyncStateSyncing')
+      : syncVisualState === 'synced'
+        ? t('kodiakBoardSyncStateSynced')
+        : syncVisualState === 'offline'
+          ? t('kodiakBoardSyncStateOffline')
+          : t('kodiakBoardSyncStateLocal')
+  const syncTooltip =
+    syncState === 'synced'
+      ? t('kodiakBoardSyncHintSynced')
+      : syncState === 'offline'
+        ? t('kodiakBoardSyncHintOffline')
+        : t('kodiakBoardSyncHintLocal')
 
   const openCreateDialog = (status: KodiakCardStatus = 'todo') => {
     editorSequenceRef.current += 1
@@ -220,6 +297,7 @@ export function KodiakBoardPanel({
   }
 
   const handleSaveFromDialog = async (cardToSave: KodiakCard) => {
+    mutationBusyRef.current = true
     setDialogBusy(true)
     setDialogError(null)
     try {
@@ -229,8 +307,10 @@ export function KodiakBoardPanel({
     } catch (error) {
       setDialogError(readErrorMessage(error))
     } finally {
+      mutationBusyRef.current = false
       setDialogBusy(false)
     }
+    triggerBackgroundSync(false)
   }
 
   const handleDeleteFromDialog = async (cardId: string) => {
@@ -246,6 +326,7 @@ export function KodiakBoardPanel({
     ) {
       return
     }
+    mutationBusyRef.current = true
     setDialogBusy(true)
     setDialogError(null)
     try {
@@ -257,12 +338,15 @@ export function KodiakBoardPanel({
       setDialogError(message)
       onNotify(t('kodiakBoardUnableToDelete'), message, 'warning')
     } finally {
+      mutationBusyRef.current = false
       setDialogBusy(false)
     }
+    triggerBackgroundSync(false)
   }
 
   const moveCardToStatus = async (card: KodiakCard, nextStatus: KodiakCardStatus) => {
     if (card.status === nextStatus) return
+    mutationBusyRef.current = true
     try {
       const saved = await saveKodiakCard(applicationMode, repositoryPath, {
         ...card,
@@ -271,6 +355,25 @@ export function KodiakBoardPanel({
       upsertLocalCard(saved)
     } catch (error) {
       onNotify(t('kodiakBoardUnableToSave'), readErrorMessage(error), 'warning')
+    } finally {
+      mutationBusyRef.current = false
+    }
+    triggerBackgroundSync(false)
+  }
+
+  const handleIgnoreBoardDirectory = async () => {
+    if (ignoringDirectory) return
+    mutationBusyRef.current = true
+    setIgnoringDirectory(true)
+    try {
+      await ignoreBoardDirectory(applicationMode, repositoryPath)
+      await onRefreshWorkspace?.()
+      onNotify(t('kodiakBoardIgnoreDirectoryDone'), t('sharedIgnoreUpdatedUntrackedOnly'), 'success')
+    } catch (error) {
+      onNotify(t('ignoreWriteFailed'), readErrorMessage(error), 'warning')
+    } finally {
+      mutationBusyRef.current = false
+      setIgnoringDirectory(false)
     }
   }
 
@@ -314,13 +417,35 @@ export function KodiakBoardPanel({
         </div>
 
         <div className="kodiak-board__actions">
+          <span
+            className={`kodiak-board__sync-pill is-${syncVisualState}`}
+            role="status"
+            aria-live="polite"
+            title={syncTooltip}
+          >
+            <i aria-hidden="true" />
+            <span>{syncLabel}</span>
+          </span>
+
+          {showIgnoreBoardButton && (
+            <TextButton
+              className="kodiak-board__ignore-btn"
+              disabled={ignoringDirectory}
+              title={t('kodiakBoardIgnoreDirectoryHint')}
+              onClick={() => void handleIgnoreBoardDirectory()}
+            >
+              <EyeOff size={13} aria-hidden="true" />
+              <span>{t('kodiakBoardIgnoreDirectory')}</span>
+            </TextButton>
+          )}
+
           <button
             type="button"
             className="icon-button local-changes__refresh"
             aria-label={t('kodiakBoardRefresh')}
             title={t('kodiakBoardRefresh')}
             disabled={loading || refreshing}
-            onClick={refreshCardsInBackground}
+            onClick={() => triggerBackgroundSync(true)}
           >
             <span className="icon-button__glyph">
               <RefreshCw size={13} className={refreshing ? 'is-spinning' : undefined} />
