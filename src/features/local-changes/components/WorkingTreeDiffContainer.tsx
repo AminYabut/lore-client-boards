@@ -2,7 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { useClientPreferences } from '../../../hooks/useClientPreferences'
 import { t } from '../../../i18n'
-import { loadBinaryFilePreview, loadRevisionText, loadWorkingTreeDiff, loadWorkspaceText } from '../../../services/lore'
+import {
+  analyzeConflictFile,
+  loadBinaryFilePreview,
+  loadRevisionText,
+  loadWorkingTreeDiff,
+  loadWorkspaceText,
+  validateMergedFile
+} from '../../../services/lore'
 import {
   changeFilePath,
   previewSourcePath,
@@ -27,9 +34,12 @@ import type {
   BinaryDiffPreview,
   BinaryFilePreview,
   ChangeFile,
+  ConflictSession,
   LoreFileLock,
+  MergeAnalysisResult,
   WorkingTreeDiff
 } from '../../../types'
+import { validateMergedFileFallback } from '../lib/conflictHunkModel'
 import { resolveWorkingTreeDiffFiles } from '../lib/workingTreeDiffFiles'
 import { WorkingTreeDiff as WorkingTreeDiffView } from './WorkingTreeDiff'
 
@@ -37,6 +47,7 @@ interface WorkingTreeDiffContainerProps {
   applicationMode: ApplicationMode
   repositoryPath: string
   currentRevisionId?: string
+  conflictSession?: ConflictSession | null
   file: ChangeFile | null
   fileLock?: LoreFileLock
   selectionLabel: string | null
@@ -55,6 +66,7 @@ export function WorkingTreeDiffContainer({
   applicationMode,
   repositoryPath,
   currentRevisionId,
+  conflictSession = null,
   file,
   fileLock,
   selectionLabel,
@@ -71,7 +83,7 @@ export function WorkingTreeDiffContainer({
   const [diff, setDiff] = useState<WorkingTreeDiff | null>(null)
   const [diffLoading, setDiffLoading] = useState(false)
   const [diffError, setDiffError] = useState<string | null>(null)
-  const [conflictContent, setConflictContent] = useState<string | undefined>(undefined)
+  const [conflictAnalysis, setConflictAnalysis] = useState<MergeAnalysisResult | null>(null)
   const [conflictContentLoading, setConflictContentLoading] = useState(false)
   const [conflictContentError, setConflictContentError] = useState<string | null>(null)
   const [binaryPreview, setBinaryPreview] = useState<BinaryDiffPreviewView | null>(null)
@@ -107,7 +119,7 @@ export function WorkingTreeDiffContainer({
 
     // 状态写入位于 effect 内联的 async 函数体中，执行时机与同步路径一致。
     void (async () => {
-      setConflictContent(undefined)
+      setConflictAnalysis(null)
       setConflictContentError(null)
 
       const conflict = Boolean(file?.conflict && file?.conflictUnresolved && effectiveContentKind === 'text')
@@ -118,10 +130,10 @@ export function WorkingTreeDiffContainer({
       const path = changeFilePath(file!)
       setConflictContentLoading(true)
       await conflictQueue.current
-        .run(() => loadWorkspaceText(repositoryPath, path))
-        .then((content) => {
+        .run(() => analyzeConflictFile(repositoryPath, path, conflictSession))
+        .then((analysis) => {
           if (requestId !== conflictRequestCounter.current) return
-          setConflictContent(content)
+          setConflictAnalysis(analysis)
         })
         .catch((error) => {
           if (requestId !== conflictRequestCounter.current) return
@@ -133,7 +145,19 @@ export function WorkingTreeDiffContainer({
           }
         })
     })()
-  }, [applicationMode, effectiveContentKind, file, repositoryPath])
+  }, [applicationMode, conflictSession, effectiveContentKind, file, repositoryPath])
+
+  const handleValidateMergedFile = useCallback(
+    (content: string) => {
+      if (!file) return Promise.resolve({ valid: false, errors: [], warnings: [] })
+      const path = changeFilePath(file)
+      if (applicationMode === 'browser-demo') {
+        return Promise.resolve(validateMergedFileFallback(path, content))
+      }
+      return validateMergedFile(path, content)
+    },
+    [applicationMode, file]
+  )
 
   /**
    * 行内解决后的完整内容交回上层串行写回。
@@ -342,9 +366,10 @@ export function WorkingTreeDiffContainer({
       binaryPreview={binaryPreview}
       binaryPreviewLoading={binaryPreviewLoading}
       binaryPreviewError={binaryPreviewError}
-      conflictContent={conflictContent}
+      conflictAnalysis={conflictAnalysis}
       conflictContentLoading={conflictContentLoading}
       conflictContentError={conflictContentError}
+      onValidateMergedFile={handleValidateMergedFile}
       onConflictResolved={handleConflictResolved}
       loadDiffFiles={loadDiffFiles}
     />

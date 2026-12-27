@@ -1291,6 +1291,7 @@ function App() {
                     applicationMode={applicationMode}
                     repositoryPath={activeRepository.path}
                     currentRevisionId={currentRevisionId}
+                    conflictSession={activeSnapshot?.conflictSession ?? null}
                     file={selectedChange}
                     fileLock={selectedFileLock ?? undefined}
                     selectionLabel={selectedChangeFolder}

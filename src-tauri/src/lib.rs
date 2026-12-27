@@ -4,6 +4,7 @@ mod asset_preview;
 mod atomic_file;
 mod client_preferences;
 mod lore_adapter;
+mod merge_hunk_engine;
 mod revision_author_cache;
 mod task_board;
 
@@ -193,7 +194,9 @@ pub fn run() {
             lore_adapter::operations::lore_branch_merge,
             lore_adapter::operations::lore_conflict_session,
             lore_adapter::operations::lore_conflict_action,
+            lore_adapter::operations::lore_analyze_conflict_file,
             lore_adapter::operations::lore_write_conflict_resolution,
+            merge_hunk_engine::lore_validate_merged_file,
             lore_adapter::operations::lore_branch_archive,
             lore_adapter::operations::lore_open_workspace,
             lore_adapter::operations::lore_reveal_workspace_file,

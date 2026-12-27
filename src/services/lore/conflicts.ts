@@ -4,9 +4,30 @@ import type {
   ConflictAction,
   ConflictOperationKind,
   ConflictSession,
-  LoreOperationResult
+  LoreOperationResult,
+  MergeAnalysisResult,
+  MergeValidationResult
 } from '../../types'
 import { invokeCommand, runOperation } from './core'
+
+/** Analyze a conflicted workspace file into isolated 3-way hunks and structural metadata. */
+export async function analyzeConflictFile(
+  repositoryPath: string,
+  relativePath: string,
+  session: ConflictSession | null,
+  operationContext?: OperationContext
+): Promise<MergeAnalysisResult> {
+  return invokeCommand<MergeAnalysisResult>(
+    'lore_analyze_conflict_file',
+    { repositoryPath, relativePath, session },
+    operationContext
+  )
+}
+
+/** Validate reconstructed merged content against conflict marker, C++/UHT, and JSON guards. */
+export async function validateMergedFile(path: string, content: string): Promise<MergeValidationResult> {
+  return invokeCommand<MergeValidationResult>('lore_validate_merged_file', { path, content })
+}
 
 /** 读取真实 staged Revision 对应的冲突会话；没有进行中操作时返回 null。 */
 export async function loadConflictSession(

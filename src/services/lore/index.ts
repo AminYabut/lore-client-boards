@@ -47,7 +47,13 @@ export {
   previewRepositoryView,
   updateRepositoryConfig
 } from './config'
-export { loadConflictSession, runConflictAction, writeConflictResolution } from './conflicts'
+export {
+  analyzeConflictFile,
+  loadConflictSession,
+  runConflictAction,
+  validateMergedFile,
+  writeConflictResolution
+} from './conflicts'
 export type { ConflictResolutionWriteResult } from './conflicts'
 export {
   DEFAULT_SERVER_URL,

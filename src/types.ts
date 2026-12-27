@@ -1321,3 +1321,102 @@ export interface ClientPreferences {
   repositoryPaths: string[]
   activeRepositoryPath: string | null
 }
+
+/** Detected line-ending style preserved during 3-way merge reconstruction. */
+export type MergeLineEnding = 'lf' | 'crlf'
+
+/** Source inputs used to produce a conflict analysis. */
+export type ConflictSourceMode = 'threeWayRevision' | 'threeWayDiff3Markers' | 'twoWayFallback' | 'workspaceClean'
+
+/** Reason why a hunk requires explicit confirmation before accepting both sides. */
+export type ConcatenationWarningReason = 'headerGuardOrGeneratedInclude' | 'spansLargePortionOfFile' | 'both'
+
+/** Single intraline token slice for highlighting exact edits inside modified lines. */
+export interface InlineDiffToken {
+  text: string
+  changed: boolean
+}
+
+/** Isolated conflicting region emitted by the Rust 3-way hunk merger. */
+export interface ConflictHunk {
+  hunkIndex: number
+  segmentIndex: number
+  baseLines: string[] | null
+  oursLines: string[]
+  theirsLines: string[]
+  oursTokens: InlineDiffToken[][]
+  theirsTokens: InlineDiffToken[][]
+  oursStartLine: number
+  oursEndLine: number
+  theirsStartLine: number
+  theirsEndLine: number
+  baseStartLine: number | null
+  baseEndLine: number | null
+  contextBefore: string[]
+  contextAfter: string[]
+  requiresConcatenationOverride: boolean
+  concatenationWarningReason: ConcatenationWarningReason | null
+}
+
+/** Ordered segment covering the entire analyzed file without dropping auto-merged hunks. */
+export type MergeSegment =
+  | {
+      kind: 'unchanged'
+      lines: string[]
+      oursStartLine: number
+      theirsStartLine: number
+    }
+  | {
+      kind: 'autoMergedOurs'
+      lines: string[]
+      baseLines: string[]
+      oursStartLine: number
+    }
+  | {
+      kind: 'autoMergedTheirs'
+      lines: string[]
+      baseLines: string[]
+      theirsStartLine: number
+    }
+  | {
+      kind: 'autoMergedIdentical'
+      lines: string[]
+      oursStartLine: number
+      theirsStartLine: number
+    }
+  | {
+      kind: 'conflict'
+      hunkIndex: number
+    }
+
+export type MergeValidationSeverity = 'error' | 'warning'
+
+export interface MergeValidationIssue {
+  severity: MergeValidationSeverity
+  code: string
+  line: number
+  message: string
+}
+
+export interface MergeValidationResult {
+  valid: boolean
+  errors: MergeValidationIssue[]
+  warnings: MergeValidationIssue[]
+}
+
+export interface MergeAnalysisResult {
+  filePath: string
+  lineEnding: MergeLineEnding
+  trailingNewline: boolean
+  sourceMode: ConflictSourceMode
+  expectedContent: string
+  totalLines: number
+  unchangedLineCount: number
+  autoMergedOursHunks: number
+  autoMergedTheirsHunks: number
+  autoMergedIdenticalHunks: number
+  hasBase: boolean
+  hunks: ConflictHunk[]
+  segments: MergeSegment[]
+  initialValidation: MergeValidationResult
+}

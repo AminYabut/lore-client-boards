@@ -18,13 +18,20 @@ import {
   BinaryDiffPreview,
   DiffOptionsControl,
   LazyViewBoundary,
-  loadConflictResolutionView,
   loadTextDiffView,
   type BinaryDiffPreviewView,
   type ConflictResolutionResult,
   type TextDiffFullFileLoader
 } from '../../../shared/ui'
-import type { ChangeFile, LoreFileLock, WorkingTreeDiff } from '../../../types'
+import type {
+  ChangeFile,
+  LoreFileLock,
+  MergeAnalysisResult,
+  MergeValidationResult,
+  WorkingTreeDiff
+} from '../../../types'
+import { analyzeConflictTextFallback } from '../lib/conflictHunkModel'
+import { ConflictHunkEditor } from './ConflictHunkEditor'
 
 interface WorkingTreeDiffProps {
   file: ChangeFile | null
@@ -41,6 +48,8 @@ interface WorkingTreeDiffProps {
   conflictContent?: string
   conflictContentLoading?: boolean
   conflictContentError?: string | null
+  conflictAnalysis?: MergeAnalysisResult | null
+  onValidateMergedFile?: (content: string) => Promise<MergeValidationResult>
   onConflictResolved?: (result: ConflictResolutionResult) => void
   /** 展开全文时读取真实前后文件内容的加载器；未提供时保持部分视图。 */
   loadDiffFiles?: TextDiffFullFileLoader
@@ -61,6 +70,8 @@ export function WorkingTreeDiff({
   conflictContent,
   conflictContentLoading = false,
   conflictContentError = null,
+  conflictAnalysis = null,
+  onValidateMergedFile,
   onConflictResolved,
   loadDiffFiles
 }: WorkingTreeDiffProps) {
@@ -79,6 +90,12 @@ export function WorkingTreeDiff({
     ? shouldUseRepositoryPreview(file, changeFilePath(file), preferences.binaryDiffVisible, contentKind)
     : false
   const pathTransition = file ? changeFilePathTransition(file) : null
+  const effectiveConflictAnalysis = useMemo(() => {
+    if (!showInlineConflict || !file) return null
+    if (conflictAnalysis) return conflictAnalysis
+    if (conflictContent !== undefined) return analyzeConflictTextFallback(changeFilePath(file), conflictContent)
+    return null
+  }, [conflictAnalysis, conflictContent, file, showInlineConflict])
   const filePathLabel = file
     ? pathTransition
       ? t('status.pathTransition', {
@@ -166,7 +183,7 @@ export function WorkingTreeDiff({
             <strong>{t('unableToLoadFileDiff')}</strong>
             <span>{conflictContentError}</span>
           </div>
-        ) : conflictContent === undefined && conflictContentLoading ? null : conflictContent === undefined ? (
+        ) : !effectiveConflictAnalysis && conflictContentLoading ? null : !effectiveConflictAnalysis ? (
           <div className="working-diff__empty">
             <FileQuestion size={28} />
             <strong>{t('conflictContentUnavailable')}</strong>
@@ -177,15 +194,11 @@ export function WorkingTreeDiff({
             className="working-diff__viewport working-diff__conflict"
             aria-label={t('status.textDiffOf', { name: file.name })}
           >
-            <LazyViewBoundary
-              load={loadConflictResolutionView}
-              resetKey={changeFilePath(file)}
-              viewProps={{
-                content: conflictContent,
-                fileName: file.name,
-                themeType,
-                onResolved: onConflictResolved ?? (() => undefined)
-              }}
+            <ConflictHunkEditor
+              key={`${changeFilePath(file)}:${effectiveConflictAnalysis.expectedContent.length}:${effectiveConflictAnalysis.sourceMode}`}
+              analysis={effectiveConflictAnalysis}
+              onValidateMergedFile={onValidateMergedFile}
+              onResolved={onConflictResolved ?? (() => undefined)}
             />
           </div>
         )
