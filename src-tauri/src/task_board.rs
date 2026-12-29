@@ -342,13 +342,12 @@ fn parse_board_metadata_event(event: &Value) -> Option<(String, String)> {
                 s.to_owned()
             } else if let Some(n) = value_data.as_u64() {
                 n.to_string()
-            } else if let Some(n) = value_data.as_i64() {
+            } else {
+                let n = value_data.as_i64()?;
                 if n < 0 {
                     return None;
                 }
                 n.to_string()
-            } else {
-                return None;
             }
         }
     };

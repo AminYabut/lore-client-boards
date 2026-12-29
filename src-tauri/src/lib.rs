@@ -3,6 +3,7 @@ mod application_links;
 mod asset_preview;
 mod atomic_file;
 mod client_preferences;
+mod color_schemes;
 mod lore_adapter;
 mod merge_hunk_engine;
 mod revision_author_cache;
@@ -85,6 +86,10 @@ pub fn run() {
             application_links::application_open_project_releases,
             client_preferences::lore_client_preferences_load,
             client_preferences::lore_client_preferences_save,
+            color_schemes::color_schemes_list,
+            color_schemes::color_schemes_import,
+            color_schemes::color_schemes_delete,
+            color_schemes::color_schemes_open_directory,
             revision_author_cache::lore_revision_author_cache_get,
             revision_author_cache::lore_revision_author_cache_store,
             lore_adapter::auth::lore_runtime_info,
@@ -208,4 +213,3 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("Failed to start Lore Client");
 }
-
