@@ -558,7 +558,8 @@ fn ignore_board_directory_in_root(repo_root: &Path) -> Result<Vec<String>, LoreC
     let gitignore_target = repo_root.join(".gitignore");
     let gitignore_is_regular = fs::symlink_metadata(&gitignore_target)
         .is_ok_and(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink());
-    if gitignore_is_regular && append_ignore_rule_idempotently(&gitignore_target, "/.boards/", false)?
+    if gitignore_is_regular
+        && append_ignore_rule_idempotently(&gitignore_target, "/.boards/", false)?
     {
         updated_files.push(".gitignore".to_owned());
     }

@@ -8,9 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish (e.g. v0.3.3)'
+        description: 'Release tag to build and publish (e.g. v0.4.0)'
         required: true
         type: string
+      include_unix:
+        description: 'Also build Linux and macOS release archives'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
@@ -22,13 +27,19 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      targets: ${{ steps.meta.outputs.targets }}
     steps:
-      - name: Resolve release tag
+      - name: Resolve release tag and targets
         id: meta
         shell: bash
         run: |
           tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_unix }}" = "true" ]; then
+            echo 'targets=[{"name":"Windows x64","platform":"windows-latest","target":"windows","outDir":"artifacts/native-windows"},{"name":"Linux x64","platform":"ubuntu-latest","target":"linux","outDir":"artifacts/native-linux"},{"name":"macOS arm64","platform":"macos-latest","target":"macos","outDir":"artifacts/native-macos"}]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'targets=[{"name":"Windows x64","platform":"windows-latest","target":"windows","outDir":"artifacts/native-windows"}]' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Check out source
         uses: actions/checkout@v4
@@ -69,19 +80,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: Windows x64
-            platform: windows-latest
-            target: windows
-            outDir: artifacts/native-windows
-          - name: Linux x64
-            platform: ubuntu-latest
-            target: linux
-            outDir: artifacts/native-linux
-          - name: macOS arm64
-            platform: macos-latest
-            target: macos
-            outDir: artifacts/native-macos
+        include: ${{ fromJson(needs.verify.outputs.targets) }}
+    continue-on-error: ${{ matrix.target != 'windows' }}
     runs-on: ${{ matrix.platform }}
     env:
       SCCACHE_GHA_ENABLED: "true"
@@ -163,9 +163,27 @@ jobs:
       - name: Verify release version
         run: bun run release:prepare --check "${{ needs.verify.outputs.tag }}"
 
+      - name: Ensure Inno Setup 6 is installed (Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          $candidates = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe',
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+          )
+          $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $found) {
+            $where = where.exe ISCC.exe 2>$null | Select-Object -First 1
+            if ($where -and (Test-Path $where)) { $found = $where }
+          }
+          if (-not $found) {
+            choco install innosetup --no-progress -y
+          }
+
       - name: Package Windows native artifacts
         if: matrix.target == 'windows'
-        run: bun scripts/package-windows.mjs -o "${{ matrix.outDir }}"
+        run: bun scripts/package-windows.mjs --require-installer -o "${{ matrix.outDir }}"
 
       - name: Package Linux native artifacts
         if: matrix.target == 'linux'
@@ -185,9 +203,8 @@ jobs:
           if (-not (Test-Path $zip)) { throw "Missing Windows update archive at $zip" }
           Copy-Item $zip "release-assets/lore-client-$version-windows-x86_64.zip"
           $setup = Join-Path "${{ matrix.outDir }}" "lore-client-setup.exe"
-          if (Test-Path $setup) {
-            Copy-Item $setup "release-assets/lore-client-$version-windows-x86_64-setup.exe"
-          }
+          if (-not (Test-Path $setup)) { throw "Missing Windows setup installer at $setup" }
+          Copy-Item $setup "release-assets/lore-client-$version-windows-x86_64-setup.exe"
 
       - name: Collect release archive assets (Linux)
         if: matrix.target == 'linux'
@@ -297,7 +314,7 @@ jobs:
             fi
             echo
             echo
-            echo "Download the native package for your platform from the assets below. Existing native installations can check for and install signed updates directly from Client Settings or the Help menu."
+            echo "Windows users upgrading from v0.3.4 or installing fresh should run \`lore-client-${CURRENT_TAG#v}-windows-x86_64-setup.exe\` once to replace the legacy Tauri installation while preserving all preferences, accounts, servers, and repositories. Existing v0.4.0+ installations auto-update in-app via signed updates."
           } > release-notes.md
 
       - name: Generate and sign NSH update manifest
@@ -333,6 +350,8 @@ jobs:
             -o release-assets \
             "${archives[@]}"
 
+          test -s "release-assets/lore-client-${version}-windows-x86_64-setup.exe"
+          test -s "release-assets/lore-client-${version}-windows-x86_64.zip"
           test -s release-assets/latest.json
           test -s release-assets/latest.json.sig
 

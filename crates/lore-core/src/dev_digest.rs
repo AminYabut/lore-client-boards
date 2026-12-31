@@ -170,10 +170,13 @@ pub fn is_allowed_code_diff_path(raw_path: &str) -> bool {
 }
 
 pub fn is_binary_patch(patch: &str) -> bool {
-    patch.lines().take_while(|line| !line.starts_with("@@")).any(|line| {
-        line == "Binary files differ"
-            || (line.starts_with("Binary files ") && line.ends_with(" differ"))
-    })
+    patch
+        .lines()
+        .take_while(|line| !line.starts_with("@@"))
+        .any(|line| {
+            line == "Binary files differ"
+                || (line.starts_with("Binary files ") && line.ends_with(" differ"))
+        })
 }
 
 /// Format Unix epoch milliseconds as `YYYY-MM-DD HH:MM UTC` without pulling in `chrono`.
@@ -242,13 +245,20 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
     }
-    let mut out = text.chars().take(max_chars.saturating_sub(1)).collect::<String>();
+    let mut out = text
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>();
     out.push('…');
     out
 }
 
 fn diff_lang_tag(path: &str) -> &'static str {
-    match path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).as_deref() {
+    match path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .as_deref()
+    {
         Some("h" | "hpp" | "inl" | "cpp" | "c") => "cpp",
         Some("cs") => "csharp",
         Some("ini") => "ini",
@@ -457,14 +467,20 @@ pub fn save_digest_markdown_to_dir(
     fs::create_dir_all(dir).map_err(|error| {
         LoreCommandError::new(
             "digest_save_failed",
-            format!("Failed to create digest directory {}: {error}", dir.display()),
+            format!(
+                "Failed to create digest directory {}: {error}",
+                dir.display()
+            ),
         )
     })?;
     let file_path = dir.join(format!("{}-dev-digest.md", repo_slug(repo_name)));
     write_file_atomically(&file_path, markdown.as_bytes()).map_err(|error| {
         LoreCommandError::new(
             "digest_save_failed",
-            format!("Failed to write digest file {}: {error}", file_path.display()),
+            format!(
+                "Failed to write digest file {}: {error}",
+                file_path.display()
+            ),
         )
     })?;
     Ok(file_path.to_string_lossy().into_owned())
@@ -509,7 +525,10 @@ pub fn build_dev_digest(
         md.push_str(&format!("- **Author Filter:** `{author}`\n"));
     }
 
-    md.push_str(&format!("\n## Recent Revisions ({})\n", input.revisions.len()));
+    md.push_str(&format!(
+        "\n## Recent Revisions ({})\n",
+        input.revisions.len()
+    ));
     if input.revisions.is_empty() {
         md.push_str("_No matching revisions found._\n");
     } else {
@@ -538,7 +557,11 @@ pub fn build_dev_digest(
     }
 
     if !input.code_diffs.is_empty() {
-        append_code_diffs_section(&mut md, input.diff_source_label.as_deref(), &input.code_diffs);
+        append_code_diffs_section(
+            &mut md,
+            input.diff_source_label.as_deref(),
+            &input.code_diffs,
+        );
     }
 
     let (markdown, truncated) = enforce_digest_byte_cap(md, MAX_DIGEST_BYTES);
@@ -631,7 +654,9 @@ mod tests {
         assert!(result.markdown.contains("# Dev Digest — Project Meridian"));
         assert!(result.markdown.contains("`meridian-world`"));
         assert!(result.markdown.contains("`abcdef12`"));
-        assert!(result.markdown.contains("2 modified · 1 added · 0 deleted · 0 conflicted"));
+        assert!(result
+            .markdown
+            .contains("2 modified · 1 added · 0 deleted · 0 conflicted"));
         assert!(result.markdown.contains("**Source/** (2):"));
         assert!(result.markdown.contains("**Content/** (8):"));
         assert!(result.markdown.contains("(+3 more)"));

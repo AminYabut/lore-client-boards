@@ -634,6 +634,7 @@ static LEGACY_TAURI_MIGRATED: std::sync::Once = std::sync::Once::new();
 struct LegacyTauriWorkspaceLayout {
     sidebar_width: Option<f64>,
     inspector_width: Option<f64>,
+    primary_width: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -666,6 +667,9 @@ struct LegacyTauriPreferences {
     local_changes_commit_message_height: Option<f64>,
     local_changes_collapsed_directories: Option<Vec<RepositoryCollapsedDirectories>>,
     local_changes_diff_visible: Option<bool>,
+    local_changes_push_after_commit: Option<bool>,
+    #[serde(default, alias = "serverUrl", alias = "defaultServerUrl")]
+    server: Option<String>,
     revision_changes_view: Option<String>,
     revision_changes_browser_width: Option<f64>,
     revision_changes_diff_visible: Option<bool>,
@@ -683,11 +687,77 @@ struct LegacyTauriPreferences {
     active_repository_path: Option<String>,
 }
 
+fn extract_server_root_url(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim().trim_end_matches('/');
+    let scheme_end = trimmed.find("://")?;
+    let scheme = &trimmed[..scheme_end];
+    if scheme.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let after_scheme = &trimmed[scheme_end + 3..];
+    let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty()
+        || authority.contains(['@', '?', '#'])
+        || authority.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let candidate = format!("{scheme}://{authority}");
+    if candidate.len() > 2048 || validate_server_url(&candidate).is_err() {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn resolve_legacy_default_server(
+    explicit_server: Option<&str>,
+    last_root: Option<&str>,
+    open_roots: &[String],
+) -> String {
+    if let Some(url) = explicit_server.and_then(extract_server_root_url) {
+        return url;
+    }
+    for repo_root in last_root
+        .into_iter()
+        .chain(open_roots.iter().map(String::as_str))
+    {
+        let repo_path = Path::new(repo_root);
+        if !repo_path.is_dir() {
+            continue;
+        }
+        if let Some(url) = read_repository_configuration(repo_path)
+            .ok()
+            .and_then(|cfg| cfg.remote_url)
+            .and_then(|remote| extract_server_root_url(&remote))
+        {
+            return url;
+        }
+    }
+    "lore://127.0.0.1:41337".to_owned()
+}
+
 fn convert_legacy_tauri_preferences(bytes: &[u8]) -> Option<Preferences> {
     let legacy: LegacyTauriPreferences = serde_json::from_slice(bytes).ok()?;
     let positive_finite = |value: Option<f64>, fallback: f64| match value {
         Some(n) if n.is_finite() && n > 0.0 => n,
         _ => fallback,
+    };
+
+    let mut resolved_cache = std::collections::HashMap::<String, String>::new();
+    let mut resolve_path = |raw: &str| {
+        let trimmed = raw.trim();
+        resolved_cache
+            .entry(trimmed.to_owned())
+            .or_insert_with(|| {
+                resolve_existing_repository_path(trimmed).unwrap_or_else(|| trimmed.to_owned())
+            })
+            .clone()
     };
 
     let theme = match legacy.theme.as_deref() {
@@ -709,31 +779,70 @@ fn convert_legacy_tauri_preferences(bytes: &[u8]) -> Option<Preferences> {
     let layout = legacy.workspace_layout.unwrap_or_default();
     let last_root = legacy
         .active_repository_path
-        .filter(|path| !path.trim().is_empty() && Path::new(path).is_absolute());
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty() && Path::new(path).is_absolute())
+        .map(&mut resolve_path);
 
-    let open_roots: Vec<String> = legacy
-        .repository_paths
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|path| !path.trim().is_empty() && Path::new(path).is_absolute())
-        .take(256)
-        .collect();
-    let recent_roots = open_roots.clone();
+    let mut seen_roots = std::collections::HashSet::<String>::new();
+    let mut open_roots = Vec::<String>::new();
+    for raw in legacy.repository_paths.unwrap_or_default() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !Path::new(trimmed).is_absolute() {
+            continue;
+        }
+        let resolved = resolve_path(trimmed);
+        if seen_roots.insert(resolved.clone()) {
+            open_roots.push(resolved);
+        }
+    }
+    if let Some(ref active) = last_root {
+        if !open_roots.iter().any(|path| path == active) {
+            open_roots.insert(0, active.clone());
+        }
+    }
+    open_roots.truncate(256);
 
-    let bindings: Vec<RepositoryAuthAccountBinding> = legacy
-        .auth_account_bindings
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|b| {
-            Path::new(&b.repository_path).is_absolute()
-                && !b.user_id.trim().is_empty()
-                && b.user_id.len() <= 512
-                && !b.auth_url.trim().is_empty()
-                && !b.auth_url.contains(['?', '#', '@'])
-                && b.auth_url.len() <= 2048
-        })
-        .take(256)
-        .collect();
+    let mut recent_seen = std::collections::HashSet::<String>::new();
+    let mut recent_roots = Vec::<String>::new();
+    for path in last_root.iter().chain(open_roots.iter()) {
+        if recent_seen.insert(path.clone()) {
+            recent_roots.push(path.clone());
+        }
+    }
+    recent_roots.truncate(256);
+
+    let server =
+        resolve_legacy_default_server(legacy.server.as_deref(), last_root.as_deref(), &open_roots);
+
+    let mut binding_index = std::collections::HashMap::<String, (usize, bool)>::new();
+    let mut bindings = Vec::<RepositoryAuthAccountBinding>::new();
+    for mut binding in legacy.auth_account_bindings.unwrap_or_default() {
+        let trimmed = binding.repository_path.trim();
+        if trimmed.is_empty()
+            || !Path::new(trimmed).is_absolute()
+            || binding.user_id.trim().is_empty()
+            || binding.user_id.len() > 512
+            || binding.auth_url.trim().is_empty()
+            || binding.auth_url.contains(['?', '#', '@'])
+            || binding.auth_url.len() > 2048
+        {
+            continue;
+        }
+        let resolved = resolve_path(trimmed);
+        let canonical = trimmed == resolved;
+        binding.repository_path = resolved.clone();
+        if let Some((index, existing_canonical)) = binding_index.get_mut(&resolved) {
+            if canonical && !*existing_canonical {
+                bindings[*index] = binding;
+                *existing_canonical = true;
+            }
+        } else {
+            binding_index.insert(resolved, (bindings.len(), canonical));
+            bindings.push(binding);
+        }
+    }
+    bindings.truncate(256);
 
     let stage_split = match legacy.local_changes_stage_split {
         Some(n) if n.is_finite() => n.clamp(0.10, 0.90),
@@ -762,19 +871,70 @@ fn convert_legacy_tauri_preferences(bytes: &[u8]) -> Option<Preferences> {
     let local_changes_commit_message_height = legacy
         .local_changes_commit_message_height
         .filter(|h| h.is_finite() && *h > 0.0 && *h <= 2000.0);
-    let local_changes_collapsed_directories = legacy
+
+    let mut collapsed_index = std::collections::HashMap::<String, (usize, bool)>::new();
+    let mut local_changes_collapsed_directories = Vec::<RepositoryCollapsedDirectories>::new();
+    if let Some(items) = legacy
         .local_changes_collapsed_directories
         .filter(|items| valid_collapsed_directories(items))
-        .unwrap_or_default();
-    let repository_tab_customizations = legacy
+    {
+        for mut entry in items {
+            let trimmed = entry.repository_path.trim();
+            let resolved = resolve_path(trimmed);
+            let canonical = trimmed == resolved;
+            entry.repository_path = resolved.clone();
+            if let Some((index, existing_canonical)) = collapsed_index.get_mut(&resolved) {
+                if canonical && !*existing_canonical {
+                    local_changes_collapsed_directories[*index] = entry;
+                    *existing_canonical = true;
+                }
+            } else {
+                collapsed_index.insert(
+                    resolved,
+                    (local_changes_collapsed_directories.len(), canonical),
+                );
+                local_changes_collapsed_directories.push(entry);
+            }
+        }
+    }
+
+    let mut customization_index = std::collections::HashMap::<String, (usize, bool)>::new();
+    let mut repository_tab_customizations = Vec::<RepositoryTabCustomization>::new();
+    if let Some(items) = legacy
         .repository_tab_customizations
         .filter(|items| valid_repository_tab_customizations(items))
-        .unwrap_or_default();
+    {
+        for mut customization in items {
+            let trimmed = customization.repository_path.trim();
+            let resolved = resolve_path(trimmed);
+            let canonical = trimmed == resolved;
+            customization.repository_path = resolved.clone();
+            if let Some((index, existing_canonical)) = customization_index.get_mut(&resolved) {
+                let existing = &mut repository_tab_customizations[*index];
+                if canonical && !*existing_canonical {
+                    existing.name = customization.name.or(existing.name.take());
+                    existing.color = customization.color.or(existing.color.take());
+                    existing.icon = customization.icon.or(existing.icon.take());
+                    *existing_canonical = true;
+                } else {
+                    existing.name = existing.name.take().or(customization.name);
+                    existing.color = existing.color.take().or(customization.color);
+                    existing.icon = existing.icon.take().or(customization.icon);
+                }
+            } else {
+                customization_index
+                    .insert(resolved, (repository_tab_customizations.len(), canonical));
+                repository_tab_customizations.push(customization);
+            }
+        }
+    }
+
+    let primary_width = layout.primary_width.filter(|w| w.is_finite() && *w > 0.0);
 
     let preferences = Preferences {
         language,
         theme,
-        sidebar: legacy.branch_sidebar_visible.unwrap_or(true),
+        sidebar: legacy.branch_sidebar_visible.unwrap_or(false),
         split,
         inspector,
         tree,
@@ -788,7 +948,7 @@ fn convert_legacy_tauri_preferences(bytes: &[u8]) -> Option<Preferences> {
             recent_roots,
             view: "history".to_owned(),
             identity: legacy.default_identity.unwrap_or_default(),
-            server: "lore://127.0.0.1:41337".to_owned(),
+            server,
             stage_split,
             changes_width: default_changes_width(),
             browser_width: default_browser_width(),
@@ -808,8 +968,11 @@ fn convert_legacy_tauri_preferences(bytes: &[u8]) -> Option<Preferences> {
             merge_tool: String::new(),
             external_diff_tools,
             external_merge_tools,
-            flat_history: legacy.revision_history_lane_mode.as_deref() != Some("graph"),
-            primary_width: None,
+            flat_history: !matches!(
+                legacy.revision_history_lane_mode.as_deref(),
+                Some("topology" | "graph")
+            ),
+            primary_width,
             inspector_collapsed: false,
             local_changes_diff_visible: legacy.local_changes_diff_visible,
             revision_changes_diff_visible: legacy.revision_changes_diff_visible,
@@ -820,7 +983,7 @@ fn convert_legacy_tauri_preferences(bytes: &[u8]) -> Option<Preferences> {
                 .local_changes_staged_view
                 .as_deref()
                 .map(|v| v == "tree"),
-            local_changes_push_after_commit: Some(true),
+            local_changes_push_after_commit: legacy.local_changes_push_after_commit.or(Some(true)),
             local_changes_commit_message_height,
             local_changes_collapsed_directories,
             repository_tab_customizations,
@@ -831,17 +994,8 @@ fn convert_legacy_tauri_preferences(bytes: &[u8]) -> Option<Preferences> {
     decode_preferences(&encoded).ok()
 }
 
-/// 首次启动新版客户端时，从旧版 Tauri 配置目录（`com.lore.client`）无损迁移缺失的
-/// 偏好设置、作者缓存和自定义配色方案到 `com.aminyabut.loreclientboards`。
-/// 绝不覆盖目标目录已有文件，也绝不修改或删除旧目录数据。
-fn migrate_legacy_tauri_config_in_base(base_config_dir: &Path) {
-    let legacy_dir = if base_config_dir.join(LEGACY_TAURI_CONFIG_DIR_NAME).is_dir() {
-        base_config_dir.join(LEGACY_TAURI_CONFIG_DIR_NAME)
-    } else {
-        base_config_dir.join(LEGACY_UPSTREAM_CONFIG_DIR_NAME)
-    };
-    let target_dir = base_config_dir.join(CURRENT_CONFIG_DIR_NAME);
-    if !legacy_dir.is_dir() {
+fn migrate_legacy_config_dir_into(legacy_dir: &Path, target_dir: &Path) {
+    if !legacy_dir.is_dir() || legacy_dir == target_dir {
         return;
     }
 
@@ -855,7 +1009,7 @@ fn migrate_legacy_tauri_config_in_base(base_config_dir: &Path) {
                     .or_else(|| convert_legacy_tauri_preferences(&raw));
                 if let Some(converted) = converted {
                     if let Ok(encoded) = serde_json::to_vec_pretty(&converted) {
-                        if fs::create_dir_all(&target_dir).is_ok() {
+                        if fs::create_dir_all(target_dir).is_ok() {
                             let _ =
                                 crate::atomic_file::write_file_atomically(&target_prefs, &encoded);
                         }
@@ -870,7 +1024,7 @@ fn migrate_legacy_tauri_config_in_base(base_config_dir: &Path) {
         let legacy_cache = legacy_dir.join("revision-author-cache.json");
         if fs::symlink_metadata(&legacy_cache).is_ok_and(|meta| meta.file_type().is_file()) {
             if let Ok(bytes) = fs::read(&legacy_cache) {
-                if fs::create_dir_all(&target_dir).is_ok() {
+                if fs::create_dir_all(target_dir).is_ok() {
                     let _ = crate::atomic_file::write_file_atomically(&target_cache, &bytes);
                 }
             }
@@ -886,7 +1040,10 @@ fn migrate_legacy_tauri_config_in_base(base_config_dir: &Path) {
                 continue;
             };
             if !meta.file_type().is_file()
-                || path.extension().and_then(|ext| ext.to_str()) != Some("json")
+                || !path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
             {
                 continue;
             }
@@ -903,20 +1060,44 @@ fn migrate_legacy_tauri_config_in_base(base_config_dir: &Path) {
     }
 }
 
+/// 首次启动新版客户端时，按优先级从旧版 Tauri（`com.lore.client`）与上游原生版
+/// （`com.arnochenfx.loreclient`）配置目录无损迁移缺失的偏好设置、作者缓存与自定义配色方案
+/// 到 `com.aminyabut.loreclientboards`。绝不覆盖目标目录已有文件，也绝不修改或删除旧目录数据。
+fn migrate_legacy_tauri_config_in_base(base_config_dir: &Path) {
+    let target_dir = base_config_dir.join(CURRENT_CONFIG_DIR_NAME);
+    for dir_name in [
+        LEGACY_TAURI_CONFIG_DIR_NAME,
+        LEGACY_UPSTREAM_CONFIG_DIR_NAME,
+    ] {
+        migrate_legacy_config_dir_into(&base_config_dir.join(dir_name), &target_dir);
+    }
+}
+
 fn preferences_path() -> Result<PathBuf, LoreCommandError> {
     Ok(config_directory()?.join("client-preferences.json"))
 }
 
 pub fn config_directory() -> Result<PathBuf, LoreCommandError> {
-    let base = directories::BaseDirs::new()
-        .map(|dirs| dirs.config_dir().to_path_buf())
-        .ok_or_else(|| {
-            LoreCommandError::new(
-                "reader_preferences_unavailable",
-                "No application configuration directory",
-            )
-        })?;
-    LEGACY_TAURI_MIGRATED.call_once(|| migrate_legacy_tauri_config_in_base(&base));
+    let dirs = directories::BaseDirs::new().ok_or_else(|| {
+        LoreCommandError::new(
+            "reader_preferences_unavailable",
+            "No application configuration directory",
+        )
+    })?;
+    let base = dirs.config_dir().to_path_buf();
+    let local_base = dirs.config_local_dir().to_path_buf();
+    LEGACY_TAURI_MIGRATED.call_once(|| {
+        migrate_legacy_tauri_config_in_base(&base);
+        if local_base != base {
+            let target_dir = base.join(CURRENT_CONFIG_DIR_NAME);
+            for dir_name in [
+                LEGACY_TAURI_CONFIG_DIR_NAME,
+                LEGACY_UPSTREAM_CONFIG_DIR_NAME,
+            ] {
+                migrate_legacy_config_dir_into(&local_base.join(dir_name), &target_dir);
+            }
+        }
+    });
     Ok(base.join(CURRENT_CONFIG_DIR_NAME))
 }
 
@@ -1604,6 +1785,213 @@ mod tests {
             fs::read_to_string(target.join("revision-author-cache.json")).unwrap(),
             "{\"entries\":9}"
         );
+    }
+
+    #[test]
+    fn migrates_v034_topology_server_url_and_merges_fallback_legacy_dirs() {
+        let base = tempfile::tempdir().unwrap();
+        let legacy_tauri = base.path().join(LEGACY_TAURI_CONFIG_DIR_NAME);
+        let legacy_upstream = base.path().join(LEGACY_UPSTREAM_CONFIG_DIR_NAME);
+        let target = base.path().join(CURRENT_CONFIG_DIR_NAME);
+        fs::create_dir_all(legacy_tauri.join(crate::color_schemes::COLOR_SCHEMES_DIR_NAME))
+            .unwrap();
+        fs::create_dir_all(legacy_upstream.join(crate::color_schemes::COLOR_SCHEMES_DIR_NAME))
+            .unwrap();
+
+        let active_repo = base.path().join("meridian-game");
+        let other_repo = base.path().join("tools-repo");
+        fs::create_dir_all(active_repo.join(".lore")).unwrap();
+        fs::create_dir_all(other_repo.join(".lore")).unwrap();
+        fs::write(
+            active_repo.join(".lore").join("config.toml"),
+            "remote_url = \"lore://studio.internal:41337/meridian-game\"\nidentity = \"Dev <dev@studio.local>\"\n",
+        )
+        .unwrap();
+        let active_path = active_repo.to_string_lossy().into_owned();
+        let other_path = other_repo.to_string_lossy().into_owned();
+        let alias_active = active_repo.join(".").to_string_lossy().into_owned();
+        let expected_active =
+            resolve_existing_repository_path(&active_path).unwrap_or_else(|| active_path.clone());
+        let expected_other =
+            resolve_existing_repository_path(&other_path).unwrap_or_else(|| other_path.clone());
+
+        let tauri_prefs = serde_json::json!({
+            "version": 5,
+            "theme": "dark",
+            "language": "en-US",
+            "defaultIdentity": "Dev <dev@studio.local>",
+            "workspaceLayout": {
+                "sidebarWidth": 250,
+                "inspectorWidth": 610,
+                "primaryWidth": 480
+            },
+            "localChangesPushAfterCommit": false,
+            "revisionHistoryLaneMode": "topology",
+            "authAccountBindings": [
+                {
+                    "repositoryPath": alias_active,
+                    "authUrl": "https://auth.alias.local",
+                    "userId": "alias-user"
+                },
+                {
+                    "repositoryPath": expected_active,
+                    "authUrl": "https://auth.studio.local",
+                    "userId": "canonical-user"
+                }
+            ],
+            "repositoryTabCustomizations": [
+                {
+                    "repositoryPath": alias_active,
+                    "name": "Meridian Alias",
+                    "color": "#78a4ff"
+                },
+                {
+                    "repositoryPath": expected_active,
+                    "name": "Meridian",
+                    "icon": "gamepad"
+                }
+            ],
+            "repositoryPaths": [other_path],
+            "activeRepositoryPath": alias_active
+        });
+        let tauri_bytes = serde_json::to_vec_pretty(&tauri_prefs).unwrap();
+        fs::write(legacy_tauri.join("client-preferences.json"), &tauri_bytes).unwrap();
+        fs::write(
+            legacy_tauri
+                .join(crate::color_schemes::COLOR_SCHEMES_DIR_NAME)
+                .join("tauri-dark.json"),
+            b"{\"name\":\"Tauri Dark\"}",
+        )
+        .unwrap();
+
+        // 上游原生目录存在补充主题（大写扩展名）及不同偏好；偏好必须保留 com.lore.client 优先，主题则补充迁移。
+        let upstream_prefs = serde_json::json!({
+            "language": "zh-CN",
+            "theme": "light",
+            "sidebar": true,
+            "split": false,
+            "inspector": "changes",
+            "tree": true,
+            "lastRoot": null,
+            "sidebarWidth": 224.0,
+            "inspectorWidth": 620.0,
+            "filesWidth": 220.0
+        });
+        fs::write(
+            legacy_upstream.join("client-preferences.json"),
+            serde_json::to_vec_pretty(&upstream_prefs).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            legacy_upstream
+                .join(crate::color_schemes::COLOR_SCHEMES_DIR_NAME)
+                .join("upstream-light.JSON"),
+            b"{\"name\":\"Upstream Light\"}",
+        )
+        .unwrap();
+        fs::write(
+            legacy_upstream
+                .join(crate::color_schemes::COLOR_SCHEMES_DIR_NAME)
+                .join("tauri-dark.json"),
+            b"{\"name\":\"Should Not Override\"}",
+        )
+        .unwrap();
+
+        migrate_legacy_tauri_config_in_base(base.path());
+
+        let migrated_raw = fs::read(target.join("client-preferences.json")).unwrap();
+        let migrated = decode_preferences(&migrated_raw).unwrap();
+        assert_eq!(migrated.language.as_deref(), Some("en-US"));
+        assert_eq!(migrated.theme, "dark");
+        // 未指定 branchSidebarVisible 时必须保持 v0.3.4 的默认隐藏语义。
+        assert!(!migrated.sidebar);
+        assert_eq!(
+            migrated.last_root.as_deref(),
+            Some(expected_active.as_str())
+        );
+
+        let desktop = migrated.desktop.unwrap();
+        assert!(!desktop.flat_history);
+        assert_eq!(desktop.primary_width, Some(480.0));
+        assert_eq!(desktop.local_changes_push_after_commit, Some(false));
+        assert_eq!(desktop.server, "lore://studio.internal:41337");
+        assert_eq!(
+            desktop.open_roots,
+            vec![expected_active.clone(), expected_other.clone()]
+        );
+        assert_eq!(
+            desktop.recent_roots,
+            vec![expected_active.clone(), expected_other]
+        );
+        assert_eq!(desktop.bindings.len(), 1);
+        assert_eq!(desktop.bindings[0].user_id, "canonical-user");
+        assert_eq!(desktop.repository_tab_customizations.len(), 1);
+        assert_eq!(
+            desktop.repository_tab_customizations[0].name.as_deref(),
+            Some("Meridian")
+        );
+        assert_eq!(
+            desktop.repository_tab_customizations[0].color.as_deref(),
+            Some("#78a4ff")
+        );
+        assert_eq!(
+            desktop.repository_tab_customizations[0].icon.as_deref(),
+            Some("gamepad")
+        );
+
+        assert_eq!(
+            fs::read_to_string(
+                target
+                    .join(crate::color_schemes::COLOR_SCHEMES_DIR_NAME)
+                    .join("tauri-dark.json")
+            )
+            .unwrap(),
+            "{\"name\":\"Tauri Dark\"}"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                target
+                    .join(crate::color_schemes::COLOR_SCHEMES_DIR_NAME)
+                    .join("upstream-light.JSON")
+            )
+            .unwrap(),
+            "{\"name\":\"Upstream Light\"}"
+        );
+
+        // 幂等性校验：用户修改目标偏好后重跑迁移不得覆盖，且旧目录文件保持原样。
+        let custom_saved = serde_json::json!({
+            "language": "zh-CN",
+            "theme": "light",
+            "sidebar": true,
+            "split": false,
+            "inspector": "changes",
+            "tree": true,
+            "lastRoot": null,
+            "sidebarWidth": 224.0,
+            "inspectorWidth": 620.0,
+            "filesWidth": 220.0
+        });
+        let custom_bytes = serde_json::to_vec_pretty(&custom_saved).unwrap();
+        fs::write(target.join("client-preferences.json"), &custom_bytes).unwrap();
+        migrate_legacy_tauri_config_in_base(base.path());
+        assert_eq!(
+            fs::read(target.join("client-preferences.json")).unwrap(),
+            custom_bytes
+        );
+        assert_eq!(
+            fs::read(legacy_tauri.join("client-preferences.json")).unwrap(),
+            tauri_bytes
+        );
+
+        // 单独验证 flat 模式和显式 branchSidebarVisible: true。
+        let flat_prefs = serde_json::json!({
+            "branchSidebarVisible": true,
+            "revisionHistoryLaneMode": "flat"
+        });
+        let flat_converted =
+            convert_legacy_tauri_preferences(&serde_json::to_vec(&flat_prefs).unwrap()).unwrap();
+        assert!(flat_converted.sidebar);
+        assert!(flat_converted.desktop.unwrap().flat_history);
     }
 }
 

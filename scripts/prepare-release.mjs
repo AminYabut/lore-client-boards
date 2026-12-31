@@ -52,7 +52,10 @@ export function deriveEd25519PublicKey(secretKeyBase64) {
   return createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64')
 }
 
-/** 校验 `nsh.json` 的更新器配置与可选私钥是否匹配，避免发布后客户端拒签清单。 */
+export const FORK_GITHUB_REPOSITORY = 'AminYabut/lore-client-boards'
+export const UPSTREAM_GITHUB_REPOSITORY = 'ArnoChenFx/lore-client'
+
+/** 校验 `nsh.json` 的更新器配置与可选私钥是否匹配，避免发布后客户端拒签清单或误指向上游。 */
 export function validateUpdaterConfig(nshConfig, options = {}) {
   const updater = nshConfig?.updater
   if (!updater || typeof updater !== 'object') {
@@ -60,6 +63,17 @@ export function validateUpdaterConfig(nshConfig, options = {}) {
   }
   if (typeof updater.github !== 'string' || !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(updater.github)) {
     throw new Error('Invalid "updater.github" in nsh.json; expected "owner/repo".')
+  }
+  if (updater.github.toLowerCase() === UPSTREAM_GITHUB_REPOSITORY.toLowerCase()) {
+    throw new Error('nsh.json updater.github points to upstream ArnoChenFx/lore-client; expected fork repository.')
+  }
+  if (typeof options.expectedGithub === 'string' && options.expectedGithub.trim()) {
+    const expected = options.expectedGithub.trim()
+    if (updater.github !== expected) {
+      throw new Error(
+        `nsh.json updater.github ("${updater.github}") does not match expected repository ("${expected}").`
+      )
+    }
   }
   if (typeof updater.publicKey !== 'string' || !updater.publicKey.trim()) {
     throw new Error('Missing "updater.publicKey" in nsh.json; signed updates require an Ed25519 public key.')
@@ -117,7 +131,8 @@ async function main() {
 
   validateUpdaterConfig(nshConfig, {
     requireSecretKey: !checkOnly,
-    secretKey: process.env.NSH_UPDATER_SECRET_KEY ?? ''
+    secretKey: process.env.NSH_UPDATER_SECRET_KEY ?? '',
+    expectedGithub: process.env.GITHUB_REPOSITORY || FORK_GITHUB_REPOSITORY
   })
 
   console.log(`Release version and updater validation passed: ${tag}`)

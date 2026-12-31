@@ -1,7 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import { generateKeyPairSync } from 'node:crypto'
 
-import { deriveEd25519PublicKey, parseReleaseTag, validateUpdaterConfig } from './prepare-release.mjs'
+import {
+  FORK_GITHUB_REPOSITORY,
+  UPSTREAM_GITHUB_REPOSITORY,
+  deriveEd25519PublicKey,
+  parseReleaseTag,
+  validateUpdaterConfig
+} from './prepare-release.mjs'
 
 function createTestKeyPair() {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519')
@@ -43,6 +49,30 @@ describe('release updater key validation', () => {
     expect(() =>
       validateUpdaterConfig({ updater: { github: 'AminYabut/lore-client-boards' } }, { requireSecretKey: false })
     ).toThrow('updater.publicKey')
+  })
+
+  test('rejects upstream ArnoChenFx/lore-client and mismatched expectedGithub repositories', () => {
+    const pair = createTestKeyPair()
+    expect(() =>
+      validateUpdaterConfig(
+        { updater: { github: UPSTREAM_GITHUB_REPOSITORY, publicKey: pair.publicBytes } },
+        { requireSecretKey: false }
+      )
+    ).toThrow('upstream')
+
+    expect(() =>
+      validateUpdaterConfig(
+        { updater: { github: 'SomeoneElse/lore-client-boards', publicKey: pair.publicBytes } },
+        { requireSecretKey: false, expectedGithub: FORK_GITHUB_REPOSITORY }
+      )
+    ).toThrow('does not match expected repository')
+
+    expect(() =>
+      validateUpdaterConfig(
+        { updater: { github: FORK_GITHUB_REPOSITORY, publicKey: pair.publicBytes } },
+        { requireSecretKey: false, expectedGithub: FORK_GITHUB_REPOSITORY }
+      )
+    ).not.toThrow()
   })
 
   test('accepts only three-part stable release tags', () => {

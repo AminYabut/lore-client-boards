@@ -2015,7 +2015,9 @@ fn scan_cpp_directives(
             severity,
             code: "unbalanced_cpp_braces".to_owned(),
             line: last_unclosed_open_line.unwrap_or(1),
-            message: format!("Unclosed brace '{{' ({brace_depth} missing '}}' before end of file)."),
+            message: format!(
+                "Unclosed brace '{{' ({brace_depth} missing '}}' before end of file)."
+            ),
         };
         if severity == MergeValidationSeverity::Error {
             errors.push(issue);
