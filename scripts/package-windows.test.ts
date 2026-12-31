@@ -12,7 +12,7 @@ describe('Windows installer script naming alignment', () => {
       'UninstallDisplayIcon={app}\\Lore Client.exe',
       'UninstallDisplayName=Lore Client',
       '[Icons]',
-      'Name: "{autoprograms}\\Lore Client"; Filename: "{app}\\Lore Client.exe"; AppUserModelID: "com.arnochenfx.loreclient"',
+      'Name: "{autoprograms}\\Lore Client"; Filename: "{app}\\Lore Client.exe"; AppUserModelID: "com.aminyabut.loreclientboards"',
       'Name: "{autodesktop}\\Lore Client"; Filename: "{app}\\Lore Client.exe"; Tasks: desktopicon',
       '[Run]',
       'Filename: "{app}\\Lore Client.exe"; Description: "{cm:LaunchProgram,Lore Client}"',

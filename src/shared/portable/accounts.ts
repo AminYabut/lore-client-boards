@@ -1,5 +1,16 @@
 import type { LoreAuthIdentity, Repository } from '../../types'
 
+/**
+ * 判断 Lore 是否没有为协作锁返回可识别 Owner。
+ *
+ * 固定 Lore 版本可能返回空字符串、`unknown` 或 `<unknown>` 哨兵。它们都表示锁事件
+ * 没有关联到可展示的认证身份；仓库提交 identity 属于另一套语义，不能用于回填。
+ */
+export function isUnidentifiedFileLockOwner(owner: string): boolean {
+  const normalized = owner.trim().toLocaleLowerCase()
+  return normalized.length === 0 || normalized === 'unknown' || normalized === '<unknown>'
+}
+
 export function authIdentityKey(identity: Pick<LoreAuthIdentity, 'authUrl' | 'userId'>): string {
   return `${encodeURIComponent(identity.authUrl)}|${encodeURIComponent(identity.userId)}`
 }

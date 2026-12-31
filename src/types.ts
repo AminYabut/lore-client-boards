@@ -1,4 +1,4 @@
-export type NavigationView = 'history' | 'changes' | 'files' | 'branches' | 'tags'
+export type NavigationView = 'history' | 'changes' | 'files' | 'branches' | 'tags' | 'board'
 export type InspectorTab = 'changes' | 'tree'
 
 /**
@@ -1369,7 +1369,7 @@ export interface NativeDesktopOptions {
   bindings: { repositoryPath: string; authUrl: string; userId: string }[]
   openRoots: string[]
   recentRoots: string[]
-  view: 'history' | 'browse' | 'changes' | 'tools'
+  view: 'history' | 'browse' | 'changes' | 'board' | 'tools'
   identity: string
   server: string
   stageSplit: number
@@ -1428,4 +1428,115 @@ export interface NativeReaderPreferences {
   sidebarWidth: number
   inspectorWidth: number
   filesWidth: number
+}
+
+export type MergeLineEnding = 'lf' | 'crlf'
+export type ConflictSourceMode = 'threeWayRevision' | 'threeWayDiff3Markers' | 'twoWayFallback' | 'workspaceClean'
+export type ConcatenationWarningReason = 'headerGuardOrGeneratedInclude' | 'spansLargePortionOfFile' | 'both'
+
+export interface InlineDiffToken {
+  text: string
+  changed: boolean
+}
+
+export interface ConflictHunk {
+  hunkIndex: number
+  segmentIndex: number
+  baseLines: string[] | null
+  oursLines: string[]
+  theirsLines: string[]
+  oursTokens: InlineDiffToken[][]
+  theirsTokens: InlineDiffToken[][]
+  oursStartLine: number
+  oursEndLine: number
+  theirsStartLine: number
+  theirsEndLine: number
+  baseStartLine: number | null
+  baseEndLine: number | null
+  contextBefore: string[]
+  contextAfter: string[]
+  requiresConcatenationOverride: boolean
+  concatenationWarningReason: ConcatenationWarningReason | null
+}
+
+export type MergeSegment =
+  | {
+      kind: 'unchanged'
+      lines: string[]
+      oursStartLine: number
+      theirsStartLine: number
+    }
+  | {
+      kind: 'autoMergedOurs'
+      lines: string[]
+      baseLines: string[]
+      oursStartLine: number
+    }
+  | {
+      kind: 'autoMergedTheirs'
+      lines: string[]
+      baseLines: string[]
+      theirsStartLine: number
+    }
+  | {
+      kind: 'autoMergedIdentical'
+      lines: string[]
+      oursStartLine: number
+      theirsStartLine: number
+    }
+  | {
+      kind: 'conflict'
+      hunkIndex: number
+    }
+
+export type MergeValidationSeverity = 'error' | 'warning'
+
+export interface MergeValidationIssue {
+  severity: MergeValidationSeverity
+  code: string
+  line: number
+  message: string
+}
+
+export interface MergeValidationResult {
+  valid: boolean
+  errors: MergeValidationIssue[]
+  warnings: MergeValidationIssue[]
+}
+
+export interface MergeAnalysisResult {
+  filePath: string
+  lineEnding: MergeLineEnding
+  trailingNewline: boolean
+  sourceMode: ConflictSourceMode
+  expectedContent: string
+  totalLines: number
+  unchangedLineCount: number
+  autoMergedOursHunks: number
+  autoMergedTheirsHunks: number
+  autoMergedIdenticalHunks: number
+  hasBase: boolean
+  hunks: ConflictHunk[]
+  segments: MergeSegment[]
+  initialValidation: MergeValidationResult
+}
+
+export interface DevDigestOptions {
+  repositoryPath: string
+  limit: number
+  author?: string | null
+  includeBoard: boolean
+  includeCodeDiffs: boolean
+  saveToTemp: boolean
+}
+
+export interface DevDigestResult {
+  repositoryName: string
+  branch: string
+  headRevision: string | null
+  markdown: string
+  byteLength: number
+  truncated: boolean
+  savedPath: string | null
+  revisionCount: number
 }

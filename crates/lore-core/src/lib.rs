@@ -6,16 +6,19 @@ mod atomic_file;
 // 自定义配色方案校验、解析与磁盘管理。
 #[allow(dead_code)]
 pub mod color_schemes;
+pub mod dev_digest;
 // 只导出历史读取接口和经过白名单校验的操作入口，底层领域模块保持私有。
 #[allow(dead_code, unused_variables)]
 mod lore_adapter;
 pub use lore_adapter::native;
 pub use lore_adapter::reader;
+pub mod merge_hunk_engine;
 mod revision_author_cache;
+pub mod task_board;
 
 /// 在进程第一次打开 Lore Store 前应用此设置。固定版本在首次读取时缓存保留策略，
 /// 延迟修改会使客户端在调用间仍持有锁，阻塞命令行访问。
-fn initialize_lore() {
+pub(crate) fn initialize_lore() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
         #[cfg(not(test))]

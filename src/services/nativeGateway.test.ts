@@ -358,4 +358,41 @@ describe('native command contracts', () => {
       hasExternalRevisionDrift({ root: '/other', head: 'rev1', branch: 'main' }, base, { ...base, head: 'rev2' })
     ).toBe(false)
   })
+  it('wraps task board, conflict hunk analysis, validation, and dev digest native bindings', async () => {
+    const host = binding(async () => JSON.stringify({ Ok: null }))
+    host.boardList = async () => JSON.stringify({ Ok: { cards: [], warnings: [] } })
+    host.boardSync = async () =>
+      JSON.stringify({ Ok: { cards: [], warnings: [], syncState: 'localOnly', syncedAt: 123 } })
+    host.boardIgnore = async () => JSON.stringify({ Ok: ['.loreignore'] })
+    host.validateMerge = async () => JSON.stringify({ Ok: { valid: true, errors: [], warnings: [] } })
+    host.devDigest = async (json) => {
+      const opts = JSON.parse(json) as { repositoryPath: string; limit: number }
+      return JSON.stringify({
+        Ok: {
+          repositoryName: 'kodiak',
+          branch: 'main',
+          headRevision: 'abcdef12',
+          markdown: `# Dev Digest (${opts.limit})`,
+          byteLength: 18,
+          truncated: false,
+          savedPath: 'D:\\Temp\\kodiak-dev-digest.md',
+          revisionCount: 1
+        }
+      })
+    }
+    const api = createGateway(host)
+    expect(await api.boardList('repo')).toEqual({ cards: [], warnings: [] })
+    expect((await api.boardSync('repo')).syncState).toBe('localOnly')
+    expect(await api.boardIgnore('repo')).toEqual(['.loreignore'])
+    expect((await api.validateMerge('Source/A.cpp', 'int x = 1;')).valid).toBe(true)
+    const digest = await api.devDigest({
+      repositoryPath: 'repo',
+      limit: 5,
+      includeBoard: true,
+      includeCodeDiffs: false,
+      saveToTemp: true
+    })
+    expect(digest.markdown).toBe('# Dev Digest (5)')
+    expect(digest.savedPath).toContain('kodiak-dev-digest.md')
+  })
 })

@@ -25,6 +25,7 @@ import { formatBytes } from '../shared/portable'
 import { Tool, Icon, type Glyph } from '../ui/Surface'
 import { Action, Note, type UI } from '../ui/ui'
 import { DependencyView } from '../views/DependencyView'
+import { DevDigestPanel } from '../views/DevDigestPanel'
 import { useRead } from '../views/Preview'
 import type { Word, Popup } from './desk'
 import {
@@ -64,6 +65,8 @@ function Search(p: { ui: UI; mode: 'commands' | 'search' }) {
         add('history', word('history'), ws.branch, () => desk.activate('history'))
         add('folder-tree', word('browse'), ws.root, () => desk.activate('browse'))
         add('file-stack', word('changes'), ws.root, () => desk.activate('changes'))
+        add('columns-3', t('boardTab'), ws.root, () => desk.activate('board'))
+        add('file-code', t('devDigestTitle'), ws.root, () => desk.popup.set({ kind: 'devDigest' }))
         add('git-branch', t('branchOverview'), ws.branch, () => desk.showOverview('allBranches'))
         add('tags', t('tagList'), ws.root, () => desk.showOverview('allTags'))
         if (ws.head) {
@@ -352,6 +355,7 @@ function Body(p: { ui: UI; panel: Popup }) {
   if (panel.kind === 'graph') return <DependencyView ui={p.ui} args={panel.args} />
   if (panel.kind === 'about') return <About ui={p.ui} />
   if (panel.kind === 'update') return <UpdatePanel ui={p.ui} />
+  if (panel.kind === 'devDigest') return <DevDigestPanel ui={p.ui} />
   if (panel.kind === 'form') {
     if (panel.form.command === 'lore_repository_list') return <ServerDialog ui={p.ui} form={panel.form} />
     if (panel.form.command === 'lore_repository_clone') return <CloneForm ui={p.ui} form={panel.form} />
@@ -719,6 +723,17 @@ function describePanel(ui: UI, panel: Popup): PanelChrome {
         wide: true,
         icon: 'panels-top-left',
         eyebrow: word('about').toUpperCase(),
+        flushBody: true
+      }
+    case 'devDigest':
+      return {
+        title: t('devDigestTitle'),
+        width: 720,
+        height: 600,
+        maxHeight: '92%',
+        wide: true,
+        icon: 'file-code',
+        eyebrow: 'DEV DIGEST',
         flushBody: true
       }
     case 'update':

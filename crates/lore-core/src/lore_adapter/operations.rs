@@ -644,6 +644,191 @@ pub async fn lore_conflict_action(
     .await
 }
 
+fn read_optional_revision_utf8_text(
+    repository_path: &str,
+    revision: &str,
+    normalized_path: &str,
+    limit: u64,
+) -> Option<String> {
+    let revision = validate_revision(revision).ok()?;
+    let files = collect_revision_tree_files_at_paths(
+        repository_path,
+        &revision,
+        std::slice::from_ref(&normalized_path.to_owned()),
+    )
+    .ok()?;
+    let file = files.iter().find(|item| item.path == normalized_path)?;
+    if file.size > limit {
+        return None;
+    }
+    let bytes = read_revision_file_content(repository_path, file).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Analyze a conflicted workspace file into EOL-normalized 3-way hunks with structural guards.
+pub async fn lore_analyze_conflict_file(
+    operation_context: OperationContext,
+    repository_path: String,
+    relative_path: String,
+    session: Option<LoreConflictSession>,
+) -> Result<crate::merge_hunk_engine::MergeAnalysisResult, LoreCommandError> {
+    let normalized_path = validate_repository_relative_paths(vec![relative_path])?
+        .into_iter()
+        .next()
+        .expect("validated single path always yields one entry");
+    let limit = crate::lore_adapter::workspace::DEFAULT_WORKSPACE_TEXT_LIMIT_BYTES;
+
+    run_heavy_lore_task(operation_context, &WORKSPACE_TEXT_READ_LANE, move || {
+        let target_path = validate_existing_workspace_file(&repository_path, &normalized_path)?;
+        let mut file = fs::File::open(&target_path).map_err(|error| {
+            LoreCommandError::new(
+                "workspace_text_classification_failed",
+                format!(
+                    "Failed to open workspace file {}: {error}",
+                    target_path.display()
+                ),
+            )
+        })?;
+        let size = file
+            .metadata()
+            .map_err(|error| {
+                LoreCommandError::new(
+                    "workspace_text_metadata_failed",
+                    format!(
+                        "Failed to read workspace file size {}: {error}",
+                        target_path.display()
+                    ),
+                )
+            })?
+            .len();
+        if size > limit {
+            return Err(LoreCommandError::new(
+                "workspace_text_too_large",
+                format!(
+                    "File {} is {size} bytes, exceeding the inline text limit of {limit} bytes",
+                    target_path.display()
+                ),
+            ));
+        }
+
+        let mut sample = Vec::new();
+        let classification =
+            classify_file_content(&mut file, size, &mut sample).map_err(|error| {
+                LoreCommandError::new(
+                    "workspace_text_classification_failed",
+                    format!(
+                        "Failed to classify workspace file {}: {error}",
+                        target_path.display()
+                    ),
+                )
+            })?;
+        if classification.kind != FileContentKind::Text {
+            return Err(LoreCommandError::new(
+                "workspace_text_unavailable",
+                format!(
+                    "File {} is not classified as text and cannot be read for inline resolution",
+                    target_path.display()
+                ),
+            ));
+        }
+        let bytes = complete_workspace_read(file, size, sample).map_err(|error| {
+            LoreCommandError::new(
+                "workspace_text_read_failed",
+                format!(
+                    "Failed to read workspace file {}: {error}",
+                    target_path.display()
+                ),
+            )
+        })?;
+        let workspace_content = String::from_utf8(bytes).map_err(|error| {
+            LoreCommandError::new(
+                "workspace_text_decode_failed",
+                format!(
+                    "Failed to decode workspace file {} as UTF-8: {error}",
+                    target_path.display()
+                ),
+            )
+        })?;
+
+        let mut base_content = None;
+        let mut ours_content = None;
+        let mut theirs_content = None;
+
+        if contains_conflict_markers(&workspace_content) {
+            let active_session = match session {
+                Some(provided) => Some(provided),
+                None => {
+                    let status_globals = global_args(&repository_path)?;
+                    run_operation("conflict.analyze.status", move |callback| {
+                        lore::runtime().block_on(lore::repository::status(
+                            status_globals,
+                            LoreRepositoryStatusArgs {
+                                staged: 1,
+                                scan: 0,
+                                check_dirty: 0,
+                                reset: 0,
+                                sync_point: 0,
+                                revision_only: 0,
+                                count: 0,
+                                paths: LoreArray::default(),
+                            },
+                            callback,
+                        ))
+                    })
+                    .ok()
+                    .and_then(|status| recover_conflict_session(&repository_path, &status).ok())
+                    .flatten()
+                }
+            };
+
+            if let Some(active) = active_session {
+                if active.kind == LoreConflictOperationKind::Merge {
+                    if let Some(ref incoming) = active.incoming_revision {
+                        ours_content = read_optional_revision_utf8_text(
+                            &repository_path,
+                            &active.current_revision,
+                            &normalized_path,
+                            limit,
+                        );
+                        theirs_content = read_optional_revision_utf8_text(
+                            &repository_path,
+                            incoming,
+                            &normalized_path,
+                            limit,
+                        );
+                        if ours_content.is_some() && theirs_content.is_some() {
+                            base_content = external_merge_base(
+                                &repository_path,
+                                &active.current_revision,
+                                incoming,
+                            )
+                            .ok()
+                            .flatten()
+                            .and_then(|base_rev| {
+                                read_optional_revision_utf8_text(
+                                    &repository_path,
+                                    &base_rev,
+                                    &normalized_path,
+                                    limit,
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(crate::merge_hunk_engine::analyze_conflict_sources(
+            &normalized_path,
+            workspace_content,
+            base_content,
+            ours_content,
+            theirs_content,
+        ))
+    })
+    .await
+}
+
 /// 行内冲突解决的结果：内容是否已不含冲突标记，以及本次 Lore 操作结果。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -736,6 +921,19 @@ pub async fn lore_write_conflict_resolution(
             &expected_content,
             &actual_content,
         )?;
+        let resolved = !contains_conflict_markers(&content);
+        if resolved {
+            let validation =
+                crate::merge_hunk_engine::validate_merged_file(&normalized_path, &content);
+            if !validation.valid {
+                let detail = validation
+                    .errors
+                    .first()
+                    .map(|issue| format!("Line {}: {}", issue.line, issue.message))
+                    .unwrap_or_else(|| "Merged file failed structural validation".to_owned());
+                return Err(LoreCommandError::new("conflict_validation_failed", detail));
+            }
+        }
         // 使用原子替换写回冲突解决后的正文，防止写入中断截断工作区文件。
         crate::atomic_file::write_resolved_file_atomically(&target_path, content.as_bytes())
             .map_err(|error| {
@@ -748,7 +946,6 @@ pub async fn lore_write_conflict_resolution(
                 )
             })?;
 
-        let resolved = !contains_conflict_markers(&content);
         let operation_result = if resolved {
             let globals = global_args(&repository_path)?;
             let lore_paths = || LoreArray::from_vec(vec![normalized_path.clone().into()]);

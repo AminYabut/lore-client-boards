@@ -158,6 +158,8 @@ export function reason(code: string): Label {
       return 'nativeLarge'
     case 'storage_payload_invalid':
       return 'storagePayloadInvalid'
+    case 'conflict_validation_failed':
+      return 'conflictValidationFailed'
     default:
       return 'nativeReadFailed'
   }

@@ -572,6 +572,13 @@ export function History(props: { ui: UI }) {
             </Overlay>
           </If>
         </View>
+        <Action
+          id="history-dev-digest"
+          compact
+          glyph="file-code"
+          label={t('devDigestButton')}
+          onPress={() => ui.desk.popup.set({ kind: 'devDigest' })}
+        />
       </View>
       <View
         class="flex-row items-center"

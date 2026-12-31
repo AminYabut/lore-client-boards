@@ -12,6 +12,7 @@ import type { Gateway, Command } from '../services/lore/nativeGateway'
 import type { ReaderApi } from '../services/lore/nativeReader'
 import { Icon, Tool } from '../ui/Surface'
 import { Action, Hint, reason, type UI, type Label } from '../ui/ui'
+import { BoardView } from '../views/BoardView'
 import { BrowserView } from '../views/BrowserView'
 import { ChangesView } from '../views/ChangesView'
 import { History } from '../views/History'
@@ -246,6 +247,9 @@ export function ReaderApp(props: { api: ReaderApi; icon: typeof icon; gateway: G
       case '3':
         if (inWorkspace) desk.activate('changes')
         return
+      case '4':
+        if (inWorkspace) desk.activate('board')
+        return
     }
   }
   const errorVisible = () => !!error() || !!desk.notice()
@@ -306,6 +310,9 @@ export function ReaderApp(props: { api: ReaderApi; icon: typeof icon; gateway: G
                   </If>
                   <If when={tab() === 'browse'}>
                     <BrowserView ui={ui} />
+                  </If>
+                  <If when={tab() === 'board'}>
+                    <BoardView ui={ui} />
                   </If>
                 </ResizablePanel>
               </ResizablePanelGroup>

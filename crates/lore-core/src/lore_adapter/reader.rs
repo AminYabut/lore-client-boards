@@ -623,8 +623,9 @@ fn valid_collapsed_directories(items: &[RepositoryCollapsedDirectories]) -> bool
         })
 }
 
-const CURRENT_CONFIG_DIR_NAME: &str = "com.arnochenfx.loreclient";
+const CURRENT_CONFIG_DIR_NAME: &str = "com.aminyabut.loreclientboards";
 const LEGACY_TAURI_CONFIG_DIR_NAME: &str = "com.lore.client";
+const LEGACY_UPSTREAM_CONFIG_DIR_NAME: &str = "com.arnochenfx.loreclient";
 
 static LEGACY_TAURI_MIGRATED: std::sync::Once = std::sync::Once::new();
 
@@ -831,10 +832,14 @@ fn convert_legacy_tauri_preferences(bytes: &[u8]) -> Option<Preferences> {
 }
 
 /// 首次启动新版客户端时，从旧版 Tauri 配置目录（`com.lore.client`）无损迁移缺失的
-/// 偏好设置、作者缓存和自定义配色方案到 `com.arnochenfx.loreclient`。
+/// 偏好设置、作者缓存和自定义配色方案到 `com.aminyabut.loreclientboards`。
 /// 绝不覆盖目标目录已有文件，也绝不修改或删除旧目录数据。
 fn migrate_legacy_tauri_config_in_base(base_config_dir: &Path) {
-    let legacy_dir = base_config_dir.join(LEGACY_TAURI_CONFIG_DIR_NAME);
+    let legacy_dir = if base_config_dir.join(LEGACY_TAURI_CONFIG_DIR_NAME).is_dir() {
+        base_config_dir.join(LEGACY_TAURI_CONFIG_DIR_NAME)
+    } else {
+        base_config_dir.join(LEGACY_UPSTREAM_CONFIG_DIR_NAME)
+    };
     let target_dir = base_config_dir.join(CURRENT_CONFIG_DIR_NAME);
     if !legacy_dir.is_dir() {
         return;
@@ -845,7 +850,10 @@ fn migrate_legacy_tauri_config_in_base(base_config_dir: &Path) {
         let legacy_prefs = legacy_dir.join("client-preferences.json");
         if fs::symlink_metadata(&legacy_prefs).is_ok_and(|meta| meta.file_type().is_file()) {
             if let Ok(raw) = fs::read(&legacy_prefs) {
-                if let Some(converted) = convert_legacy_tauri_preferences(&raw) {
+                let converted = decode_preferences(&raw)
+                    .ok()
+                    .or_else(|| convert_legacy_tauri_preferences(&raw));
+                if let Some(converted) = converted {
                     if let Ok(encoded) = serde_json::to_vec_pretty(&converted) {
                         if fs::create_dir_all(&target_dir).is_ok() {
                             let _ =
@@ -963,7 +971,7 @@ fn decode_preferences(bytes: &[u8]) -> Result<Preferences, LoreCommandError> {
             })
             || !matches!(
                 options.view.as_str(),
-                "history" | "changes" | "browse" | "tools"
+                "history" | "changes" | "browse" | "board" | "tools"
             )
             || options.open_roots.len() > 256
             || options.recent_roots.len() > 256
@@ -1031,6 +1039,282 @@ pub async fn save_preferences(json: String) -> Result<(), LoreCommandError> {
             sync_auth_account_bindings(&desktop.bindings)?;
         }
         Ok(())
+    })
+    .await
+}
+
+/// Analyze a conflicted workspace file into EOL-normalized 3-way hunks with structural guards.
+pub async fn analyze_conflict(
+    root: String,
+    path: String,
+    session_json: Option<String>,
+) -> Result<crate::merge_hunk_engine::MergeAnalysisResult, LoreCommandError> {
+    let session = match session_json {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(serde_json::from_str(&raw).map_err(|error| {
+                LoreCommandError::new(
+                    "native_invalid_request",
+                    format!("Invalid conflict session JSON: {error}"),
+                )
+            })?)
+        }
+        _ => None,
+    };
+    operations::lore_analyze_conflict_file(context(Some(&root)), root, path, session).await
+}
+
+/// Build a paste-ready Markdown Dev Digest for an open Lore repository.
+pub async fn dev_digest(
+    options_json: String,
+) -> Result<crate::dev_digest::DevDigestResult, LoreCommandError> {
+    use crate::dev_digest::{
+        build_dev_digest, is_allowed_code_diff_path, is_binary_patch, DevDigestInput,
+        DevDigestOptions, DigestCodeDiff, DigestRevisionEntry, DigestStatusCounts,
+        MAX_CODE_DIFF_FILES,
+    };
+
+    let options: DevDigestOptions = serde_json::from_str(&options_json).map_err(|error| {
+        LoreCommandError::new(
+            "native_invalid_request",
+            format!("Invalid dev digest options JSON: {error}"),
+        )
+    })?;
+    let root = options.repository_path.trim().to_owned();
+    if root.is_empty() {
+        return Err(LoreCommandError::new(
+            "reader_invalid_repository",
+            "Repository path must not be empty",
+        ));
+    }
+    let limit = options.limit.clamp(1, 50);
+    let author_filter = options
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let ctx = context(Some(&root));
+
+    let status = repository::lore_repository_status(ctx.clone(), root.clone()).await?;
+    check_status(status.status, &status.events)?;
+    let rev_data = status
+        .events
+        .iter()
+        .find(|event| event["tagName"] == "repositoryStatusRevision")
+        .map(|event| &event["data"]);
+    let branch = rev_data
+        .and_then(|d| d["branchName"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let head_revision = rev_data.and_then(|d| revision_id(&d["revision"]));
+
+    let mut status_counts = DigestStatusCounts::default();
+    let mut dirty_code_paths = Vec::<String>::new();
+    for event in &status.events {
+        if event["tagName"] != "repositoryStatusFile" {
+            continue;
+        }
+        let data = &event["data"];
+        let action = data["action"].as_str().unwrap_or_default();
+        let conflict = flag(&data["flagConflict"]);
+        if conflict {
+            status_counts.conflicted += 1;
+        }
+        match action {
+            "add" | "added" => status_counts.added += 1,
+            "delete" | "deleted" => status_counts.deleted += 1,
+            _ => status_counts.modified += 1,
+        }
+        if options.include_code_diffs && action != "delete" && action != "deleted" {
+            if let Some(p) = data["path"].as_str() {
+                if is_allowed_code_diff_path(p)
+                    && !dirty_code_paths.iter().any(|existing| existing == p)
+                {
+                    dirty_code_paths.push(p.to_owned());
+                }
+            }
+        }
+    }
+
+    let root_folder_name = Path::new(&root)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&root)
+        .to_owned();
+    let repository_name = root_folder_name.clone();
+
+    let fetch_limit = if author_filter.is_some() {
+        (limit.saturating_mul(4)).clamp(limit, 100)
+    } else {
+        limit
+    };
+    let history_res = history::lore_revision_history(
+        ctx.clone(),
+        root.clone(),
+        Some(fetch_limit),
+        head_revision.clone(),
+        None,
+        None,
+        Some(false),
+    )
+    .await?;
+    check_status(history_res.status, &history_res.events)?;
+
+    let mut selected_entries = Vec::new();
+    let author_needle = author_filter.as_deref().map(|s| s.to_ascii_lowercase());
+    for entry in history_res.entries {
+        if let Some(ref needle) = author_needle {
+            if !entry.author_identity.to_ascii_lowercase().contains(needle) {
+                continue;
+            }
+        }
+        selected_entries.push(entry);
+        if selected_entries.len() >= limit as usize {
+            break;
+        }
+    }
+
+    let mut revisions = Vec::with_capacity(selected_entries.len());
+    let mut latest_revision_changes: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
+    for (idx, entry) in selected_entries.into_iter().enumerate() {
+        let parent = entry.parent_ids.first().cloned();
+        let changed_paths = match workspace::lore_revision_changes(
+            ctx.clone(),
+            root.clone(),
+            parent.clone(),
+            entry.revision.clone(),
+        )
+        .await
+        {
+            Ok(changes) => changes.into_iter().map(|c| c.path).collect::<Vec<_>>(),
+            Err(_) => Vec::new(),
+        };
+        if idx == 0 {
+            let code_paths = changed_paths
+                .iter()
+                .filter(|p| is_allowed_code_diff_path(p))
+                .take(MAX_CODE_DIFF_FILES)
+                .cloned()
+                .collect::<Vec<_>>();
+            latest_revision_changes.push((entry.revision.clone(), parent, code_paths));
+        }
+        revisions.push(DigestRevisionEntry {
+            revision: entry.revision,
+            author: entry.author_identity,
+            committed_at: entry.committed_at.map(|ms| ms.max(0) as u64),
+            message: entry.message,
+            changed_paths,
+        });
+    }
+
+    let board_cards = if options.include_board {
+        let cards_dir = Path::new(&root).join(".boards").join("cards");
+        if cards_dir.is_dir() {
+            crate::task_board::board_list_cards(&root)
+                .ok()
+                .map(|result| result.cards)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut diff_source_label = None;
+    let mut code_diffs = Vec::new();
+    if options.include_code_diffs {
+        if !dirty_code_paths.is_empty() {
+            dirty_code_paths.truncate(MAX_CODE_DIFF_FILES);
+            diff_source_label = Some("Working tree".to_owned());
+            if let Ok(diff_res) = workspace::lore_workspace_diff(
+                ctx.clone(),
+                root.clone(),
+                dirty_code_paths,
+                Some(2),
+                Some(false),
+                Some(false),
+            )
+            .await
+            {
+                for event in &diff_res.events {
+                    if event["tagName"] != "fileDiff" {
+                        continue;
+                    }
+                    let Some(path) = event["data"]["path"].as_str() else {
+                        continue;
+                    };
+                    let Some(patch) = event["data"]["patch"].as_str() else {
+                        continue;
+                    };
+                    if is_allowed_code_diff_path(path) && !is_binary_patch(patch) {
+                        code_diffs.push(DigestCodeDiff {
+                            path: path.to_owned(),
+                            patch: patch.to_owned(),
+                        });
+                    }
+                }
+            }
+        } else if let Some((target_rev, source_rev, code_paths)) =
+            latest_revision_changes.into_iter().next()
+        {
+            if !code_paths.is_empty() {
+                let short = if target_rev.len() > 8 {
+                    &target_rev[..8]
+                } else {
+                    &target_rev
+                };
+                diff_source_label = Some(format!("Revision `{short}`"));
+                if let Ok(diff_res) = workspace::lore_revision_diff(
+                    ctx,
+                    root.clone(),
+                    source_rev,
+                    target_rev,
+                    code_paths,
+                    Some(2),
+                    Some(false),
+                    Some(false),
+                )
+                .await
+                {
+                    for event in &diff_res.events {
+                        if event["tagName"] != "fileDiff" {
+                            continue;
+                        }
+                        let Some(path) = event["data"]["path"].as_str() else {
+                            continue;
+                        };
+                        let Some(patch) = event["data"]["patch"].as_str() else {
+                            continue;
+                        };
+                        if is_allowed_code_diff_path(path) && !is_binary_patch(patch) {
+                            code_diffs.push(DigestCodeDiff {
+                                path: path.to_owned(),
+                                patch: patch.to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let input = DevDigestInput {
+        repository_name,
+        root_folder_name,
+        branch,
+        head_revision,
+        generated_at_ms: unix_time_millis().unwrap_or_default(),
+        status_counts,
+        author_filter,
+        revisions,
+        board_cards,
+        diff_source_label,
+        code_diffs,
+    };
+
+    run_lore_task(context(None), move || {
+        build_dev_digest(input, options.save_to_temp)
     })
     .await
 }

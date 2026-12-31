@@ -1,17 +1,26 @@
 import {
+  analyzeConflictTextFallback,
   consolidateAuthIdentities,
   LatestTaskQueue,
   SupersededTaskError,
+  validateMergedFileFallback,
   changeFileOperationPaths,
-  changeFilePath
+  changeFilePath,
+  type TaskBoardListResult,
+  type TaskBoardSyncResult,
+  type TaskCard
 } from '../../shared/portable'
 import type {
   ChangeFile,
   ConflictSession,
   CustomColorScheme,
   CustomColorSchemeListResult,
+  DevDigestOptions,
+  DevDigestResult,
   LoreEvent,
   LoreOperationResult,
+  MergeAnalysisResult,
+  MergeValidationResult,
   ResolvedTheme,
   WorkspaceDirectoryEntry
 } from '../../types'
@@ -99,6 +108,14 @@ export interface NativeBinding {
     patch?: string | null
   ): Promise<string>
   themePalette?(schemeId: string, appearance: string): Promise<string>
+  boardList?(root: string): Promise<string>
+  boardSync?(root: string): Promise<string>
+  boardSave?(root: string, cardJson: string): Promise<string>
+  boardDelete?(root: string, cardId: string): Promise<string>
+  boardIgnore?(root: string): Promise<string>
+  analyzeConflict?(root: string, path: string, sessionJson?: string | null): Promise<string>
+  validateMerge?(path: string, content: string): Promise<string>
+  devDigest?(optionsJson: string): Promise<string>
 }
 
 export interface StatusSnapshot {
@@ -672,6 +689,48 @@ export function createGateway(binding: NativeBinding) {
   const deleteColorScheme = (id: string) => device<null>('color_schemes_delete', [id])
   const openColorSchemesDirectory = () => device<null>('color_schemes_open_directory')
 
+  async function boardList(root: string): Promise<TaskBoardListResult> {
+    if (!binding.boardList) return { cards: [], warnings: [] }
+    return receive<TaskBoardListResult>(binding.boardList(root))
+  }
+  async function boardSync(root: string): Promise<TaskBoardSyncResult> {
+    if (!binding.boardSync) return { cards: [], warnings: [], syncState: 'localOnly', syncedAt: Date.now() }
+    return receive<TaskBoardSyncResult>(binding.boardSync(root))
+  }
+  async function boardSave(root: string, card: TaskCard): Promise<TaskCard> {
+    if (!binding.boardSave) throw new ReaderError('reader_unsupported')
+    return receive<TaskCard>(binding.boardSave(root, JSON.stringify(card)))
+  }
+  async function boardDelete(root: string, cardId: string): Promise<null> {
+    if (!binding.boardDelete) throw new ReaderError('reader_unsupported')
+    return receive<null>(binding.boardDelete(root, cardId))
+  }
+  async function boardIgnore(root: string): Promise<string[]> {
+    if (!binding.boardIgnore) throw new ReaderError('reader_unsupported')
+    return receive<string[]>(binding.boardIgnore(root))
+  }
+  async function analyzeConflict(
+    root: string,
+    path: string,
+    session?: ConflictSession | null
+  ): Promise<MergeAnalysisResult> {
+    if (binding.analyzeConflict) {
+      return receive<MergeAnalysisResult>(binding.analyzeConflict(root, path, session ? JSON.stringify(session) : null))
+    }
+    const raw = await content(root, path)
+    return analyzeConflictTextFallback(path, raw)
+  }
+  async function validateMerge(path: string, mergedContent: string): Promise<MergeValidationResult> {
+    if (binding.validateMerge) {
+      return receive<MergeValidationResult>(binding.validateMerge(path, mergedContent))
+    }
+    return validateMergedFileFallback(path, mergedContent)
+  }
+  async function devDigest(options: DevDigestOptions): Promise<DevDigestResult> {
+    if (!binding.devDigest) throw new ReaderError('reader_unsupported')
+    return receive<DevDigestResult>(binding.devDigest(JSON.stringify(options)))
+  }
+
   return {
     call,
     accounts,
@@ -695,7 +754,15 @@ export function createGateway(binding: NativeBinding) {
     listColorSchemes,
     importColorScheme,
     deleteColorScheme,
-    openColorSchemesDirectory
+    openColorSchemesDirectory,
+    boardList,
+    boardSync,
+    boardSave,
+    boardDelete,
+    boardIgnore,
+    analyzeConflict,
+    validateMerge,
+    devDigest
   }
 }
 

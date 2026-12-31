@@ -5,7 +5,7 @@
   <p>Explore revisions, prepare changes, and manage large game projects and binary assets in one focused native workspace.</p>
   <p>
     <img src="https://img.shields.io/badge/status-preview-d99a2b" alt="Project status: Preview">
-    <img src="https://img.shields.io/github/package-json/v/ArnoChenFx/lore-client?color=78a4ff&amp;label=version" alt="Version from package.json">
+    <img src="https://img.shields.io/github/package-json/v/AminYabut/lore-client-boards?color=78a4ff&amp;label=version" alt="Version from package.json">
     <img src="https://img.shields.io/badge/desktop-Native%20Shell%20(NSH)-78a4ff" alt="Desktop framework: Native Shell (NSH)">
     <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-59636e" alt="Platforms: Windows, Linux, and macOS">
     <a href="LICENSE.txt"><img src="https://img.shields.io/badge/license-MIT-3f8f6b" alt="License: MIT"></a>
@@ -19,7 +19,7 @@
 
 ## Get started
 
-1. Download [Lore Client for Windows, Linux or macOS](https://github.com/ArnoChenFx/lore-client/releases). The native desktop app embeds Lore directly.
+1. Download [Lore Client for Windows, Linux or macOS](https://github.com/AminYabut/lore-client-boards/releases). The native desktop app embeds Lore directly.
 2. Open a local repository, initialize an existing folder, or connect to a Lore server to browse and clone a project.
 3. Choose **Browse** to inspect local files, **History** to review revisions, or **Changes** to prepare your next commit.
 

@@ -198,4 +198,63 @@ impl LoreReader {
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())
     }
+
+    pub async fn board_list(root: String) -> Result<String, String> {
+        let result = blocking(move || lore_core::task_board::board_list_cards(&root))
+            .await
+            .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    pub async fn board_sync(root: String) -> Result<String, String> {
+        let result = blocking(move || lore_core::task_board::board_sync_cards(&root))
+            .await
+            .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    pub async fn board_save(root: String, card_json: String) -> Result<String, String> {
+        let result =
+            blocking(move || lore_core::task_board::board_save_card_json(&root, &card_json))
+                .await
+                .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    pub async fn board_delete(root: String, card_id: String) -> Result<String, String> {
+        let result = blocking(move || lore_core::task_board::board_delete_card(&root, &card_id))
+            .await
+            .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    pub async fn board_ignore(root: String) -> Result<String, String> {
+        let result = blocking(move || lore_core::task_board::board_ignore_directory(&root))
+            .await
+            .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    pub async fn analyze_conflict(
+        root: String,
+        path: String,
+        session_json: Option<String>,
+    ) -> Result<String, String> {
+        encode(reader::analyze_conflict(root, path, session_json).await).await
+    }
+
+    pub async fn validate_merge(path: String, content: String) -> Result<String, String> {
+        let result = blocking(move || {
+            Ok::<_, reader::LoreCommandError>(lore_core::merge_hunk_engine::validate_merged_file(
+                &path, &content,
+            ))
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    pub async fn dev_digest(options_json: String) -> Result<String, String> {
+        encode(reader::dev_digest(options_json).await).await
+    }
 }

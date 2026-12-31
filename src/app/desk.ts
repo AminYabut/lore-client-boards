@@ -75,7 +75,7 @@ export type Popup =
   | { kind: 'references'; target: Target; point?: MenuAnchor; align?: 'start' | 'end' }
   | { kind: 'result'; command: Command; result: NativeResult; server?: string }
   | {
-      kind: 'activity' | 'search' | 'commands' | 'about' | 'update'
+      kind: 'activity' | 'search' | 'commands' | 'about' | 'update' | 'devDigest'
     }
   | { kind: 'log'; path: string }
   | { kind: 'tagDetails'; tag: LoreTag }

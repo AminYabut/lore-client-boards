@@ -22,7 +22,7 @@ import {
   shouldLoadRepositoryTextDiff,
   type ChangeTreeRow
 } from '../shared/portable'
-import type { ChangeFile, ConflictSession } from '../types'
+import type { ChangeFile, ConflictSession, MergeAnalysisResult } from '../types'
 import { DiffControls, FieldInput, Check } from '../ui/controls'
 import { Tool, Icon, Filter, Count, Badge, LockBadge } from '../ui/Surface'
 import { Action, Hint, Note, type UI } from '../ui/ui'
@@ -1040,6 +1040,7 @@ type LocalDiffPayload =
       file: ChangeFile
       path: string
       content: string
+      analysis: MergeAnalysisResult
     }
   | {
       kind: 'asset'
@@ -1073,7 +1074,13 @@ function localDiffPayloadEquals(prev: LocalDiffPayload, next: LocalDiffPayload):
   ) {
     return false
   }
-  if (prev.kind === 'conflict' && next.kind === 'conflict') return prev.content === next.content
+  if (prev.kind === 'conflict' && next.kind === 'conflict') {
+    return (
+      prev.content === next.content &&
+      prev.analysis.sourceMode === next.analysis.sourceMode &&
+      prev.analysis.hunks.length === next.analysis.hunks.length
+    )
+  }
   if (prev.kind === 'asset' && next.kind === 'asset') return assetPairEquals(prev.asset, next.asset)
   if (prev.kind === 'error' && next.kind === 'error') return prev.inlineConflict === next.inlineConflict
   if (prev.kind === 'text' && next.kind === 'text') {
@@ -1144,8 +1151,8 @@ function LocalDiff(p: {
 
       if (isConflict) {
         try {
-          const content = await gateway.content(root, filePath)
-          return { kind: 'conflict', file, path: filePath, content }
+          const analysis = await gateway.analyzeConflict(root, filePath, p.session)
+          return { kind: 'conflict', file, path: filePath, content: analysis.expectedContent, analysis }
         } catch (err) {
           if (err instanceof SupersededTaskError) throw err
           return { kind: 'error', file, path: filePath, inlineConflict: true }
@@ -1313,6 +1320,7 @@ function LocalDiff(p: {
             <ConflictView
               ui={p.ui}
               content={(current() as Extract<LocalDiffPayload, { kind: 'conflict' }>).content}
+              analysis={(current() as Extract<LocalDiffPayload, { kind: 'conflict' }>).analysis}
               filePath={current().path}
               disabled={!!desk.busy() || query.fetching()}
               onResolved={({ expectedContent, resolvedContent }) => {

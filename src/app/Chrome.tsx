@@ -741,6 +741,12 @@ export function Chrome(p: { ui: UI; welcome: boolean; choose: () => void }) {
             run: () => desk.form('lore_repository_verify')
           },
           {
+            id: 'menu-dev-digest',
+            label: t('devDigestTitle'),
+            disabled: unavailable,
+            run: () => desk.popup.set({ kind: 'devDigest' })
+          },
+          {
             id: 'repo-settings',
             label: t('settingsMenuItem'),
             disabled: unavailable,
@@ -1082,6 +1088,16 @@ export function Chrome(p: { ui: UI; welcome: boolean; choose: () => void }) {
             }}
           </Each>
           <View class="flex-1" />
+          <Tool
+            id="toolbar-dev-digest"
+            label={t('devDigestButton')}
+            icon="file-code"
+            tone="soft"
+            width={42}
+            height={34}
+            size={16}
+            onPress={() => desk.popup.set({ kind: 'devDigest' })}
+          />
           <Tool
             id="show-project"
             label={t('openProjectDirectory')}

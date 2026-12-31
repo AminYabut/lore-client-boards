@@ -1,6 +1,6 @@
 [package]
 name = "loreclient-native"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 publish = false
 
@@ -44,7 +44,7 @@ two-face = { version = "0.4", default-features = false, features = ["syntect-fan
 
 [target.'cfg(windows)'.dependencies]
 # 复用宿主已引入的 windows crate，为打包后的 Windows 窗口补齐 AppUserModel 重启属性，
-# 避免便携运行（无匹配开始菜单快捷方式）时任务栏固定/右键启动报“找不到文件 com.arnochenfx.loreclient”。
+# 避免便携运行（无匹配开始菜单快捷方式）时任务栏固定/右键启动报“找不到文件 com.aminyabut.loreclientboards”。
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_System_Com",

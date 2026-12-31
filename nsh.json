@@ -1,12 +1,12 @@
 {
   "name": "Lore Client",
-  "id": "com.arnochenfx.loreclient",
-  "version": "0.3.2",
+  "id": "com.aminyabut.loreclientboards",
+  "version": "0.4.0",
   "build": 1,
   "icon": "assets/lore.png",
   "updater": {
-    "github": "ArnoChenFx/lore-client",
-    "publicKey": "Fi8ajSBmSXf2thAebWvfYXfCy4AHaPSl0eGuG8A7T+E="
+    "github": "AminYabut/lore-client-boards",
+    "publicKey": "/zixe/uhVcdy5LQRMSzeAEsMmB9mmxnxP96tGOqwX1Y="
   },
   "dependencies": {
     "loreclient-native": {

@@ -76,6 +76,7 @@ export const paths = {
   'chevron-down': ['m6 9 6 6 6-6'],
   'chevron-up': ['m18 15-6-6-6 6'],
   'chevron-right': ['m9 18 6-6-6-6'],
+  'chevron-left': ['m15 18-6-6 6-6'],
   'chevrons-down': ['m7 6 5 5 5-5', 'm7 13 5 5 5-5'],
   'chevrons-up': ['m17 11-5-5-5 5', 'm17 18-5-5-5 5'],
   'folder-open': [

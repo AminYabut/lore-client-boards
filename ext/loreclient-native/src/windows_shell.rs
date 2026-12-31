@@ -1,10 +1,10 @@
 //! Windows 任务栏重启属性补齐。
 //!
-//! 桌面运行时启动时会为进程调用 `SetCurrentProcessExplicitAppUserModelID("com.arnochenfx.loreclient")`，
+//! 桌面运行时启动时会为进程调用 `SetCurrentProcessExplicitAppUserModelID("com.aminyabut.loreclientboards")`，
 //! 但默认不会在窗口属性存储上写入 `PKEY_AppUserModel_RelaunchCommand` 等重启元数据。
 //! 当用户直接运行便携版 `lore-client.exe`（尚未通过安装程序创建带同一 AppUserModelID 的开始菜单快捷方式）
 //! 并从任务栏右键启动、中键/Shift 点击或固定到任务栏时，Windows Explorer 无法将该 AppUserModelID
-//! 映射到可执行文件，会弹出“Windows 找不到文件 'com.arnochenfx.loreclient'”错误。
+//! 映射到可执行文件，会弹出“Windows 找不到文件 'com.aminyabut.loreclientboards'”错误。
 //!
 //! 本模块仅在打包后的 Windows 客户端进程内运行（检测到可执行文件同级存在 `nsh/app.json` 且未设置
 //! `NSH_APP_DIR`），为当前进程的无父级 `NshWindow` 顶层窗口写入 AppUserModelID、重启命令、
@@ -411,14 +411,14 @@ mod imp {
             fs::create_dir_all(dir.join("nsh")).expect("create nsh dir");
             fs::write(
                 dir.join("nsh").join("app.json"),
-                r#"{"name":"Lore Client","id":"com.arnochenfx.loreclient","version":"0.2.24"}"#,
+                r#"{"name":"Lore Client","id":"com.aminyabut.loreclientboards","version":"0.2.24"}"#,
             )
             .expect("write app.json");
             let exe = dir.join("lore-client.exe");
 
             let resolved = resolve_packaged_app_shell_metadata(&exe, false)
                 .expect("packaged manifest should resolve");
-            assert_eq!(resolved.app_id, "com.arnochenfx.loreclient");
+            assert_eq!(resolved.app_id, "com.aminyabut.loreclientboards");
             assert_eq!(resolved.display_name, "Lore Client");
             assert!(!resolved.executable_path.starts_with(r"\\?\"));
             assert_eq!(
@@ -453,7 +453,7 @@ mod imp {
         #[test]
         fn applies_app_user_model_relaunch_properties_cross_thread() {
             let metadata = PackagedAppShellMetadata {
-                app_id: "com.arnochenfx.loreclient".to_owned(),
+                app_id: "com.aminyabut.loreclientboards".to_owned(),
                 display_name: "Lore Client".to_owned(),
                 executable_path: r"E:\Lore Client\lore-client.exe".to_owned(),
             };
@@ -522,7 +522,7 @@ mod imp {
 
             let (app_id, cmd, display_name, icon) =
                 result.expect("relaunch properties should apply and read back");
-            assert_eq!(app_id, "com.arnochenfx.loreclient");
+            assert_eq!(app_id, "com.aminyabut.loreclientboards");
             assert_eq!(cmd, r#""E:\Lore Client\lore-client.exe""#);
             assert_eq!(display_name, "Lore Client");
             assert_eq!(icon, r"E:\Lore Client\lore-client.exe,0");

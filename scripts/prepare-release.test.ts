@@ -16,7 +16,7 @@ describe('release updater key validation', () => {
     expect(deriveEd25519PublicKey(pair.secretSeed)).toBe(pair.publicBytes)
     expect(() =>
       validateUpdaterConfig(
-        { updater: { github: 'ArnoChenFx/lore-client', publicKey: pair.publicBytes } },
+        { updater: { github: 'AminYabut/lore-client-boards', publicKey: pair.publicBytes } },
         { requireSecretKey: true, secretKey: pair.secretSeed }
       )
     ).not.toThrow()
@@ -28,20 +28,20 @@ describe('release updater key validation', () => {
 
     expect(() =>
       validateUpdaterConfig(
-        { updater: { github: 'ArnoChenFx/lore-client', publicKey: first.publicBytes } },
+        { updater: { github: 'AminYabut/lore-client-boards', publicKey: first.publicBytes } },
         { requireSecretKey: true, secretKey: '' }
       )
     ).toThrow('NSH_UPDATER_SECRET_KEY')
 
     expect(() =>
       validateUpdaterConfig(
-        { updater: { github: 'ArnoChenFx/lore-client', publicKey: first.publicBytes } },
+        { updater: { github: 'AminYabut/lore-client-boards', publicKey: first.publicBytes } },
         { requireSecretKey: true, secretKey: second.secretSeed }
       )
     ).toThrow('does not match')
 
     expect(() =>
-      validateUpdaterConfig({ updater: { github: 'ArnoChenFx/lore-client' } }, { requireSecretKey: false })
+      validateUpdaterConfig({ updater: { github: 'AminYabut/lore-client-boards' } }, { requireSecretKey: false })
     ).toThrow('updater.publicKey')
   })
 

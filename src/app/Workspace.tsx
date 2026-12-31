@@ -6,12 +6,13 @@ import { Icon, Tool, Count, type Glyph } from '../ui/Surface'
 import type { UI } from '../ui/ui'
 
 /** 固定左树由工作区根节点持有。三个主视图只切换它右侧的内容，纵向分割线因此始终对齐。 */
-const standard = ['browse', 'history', 'changes'] as const
+const standard = ['browse', 'history', 'changes', 'board'] as const
 type Tab = (typeof standard)[number] | 'allBranches' | 'allTags'
 const icons = {
   browse: 'folder-tree',
   history: 'history',
   changes: 'file-stack',
+  board: 'columns-3',
   allBranches: 'git-branch',
   allTags: 'tags'
 } satisfies Record<Tab, Glyph>
@@ -20,7 +21,7 @@ export function WorkspaceTabs(p: { ui: UI }) {
   const refs = new Map<Tab, ViewRef>()
   const views = computed<Tab[]>(() => (desk.overview() ? [...standard, desk.overview()!] : [...standard]))
   const current = () => desk.overview() ?? desk.tab()
-  const label = (v: Tab) => (v === 'changes' ? t('changes') : word(v))
+  const label = (v: Tab) => (v === 'changes' ? t('changes') : v === 'board' ? t('boardTab') : word(v))
   const go = (v: Tab) => {
     if (v === 'allBranches' || v === 'allTags') desk.showOverview(v)
     else desk.activate(v)
