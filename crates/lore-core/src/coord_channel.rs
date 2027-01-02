@@ -33,14 +33,19 @@ pub const COORD_BLOB_PREFIX: &str = "coord/v1/blob/";
 pub const COORD_AUDIT_PREFIX: &str = "coord/v1/audit/";
 
 pub const DEFAULT_PROJECT_ID: &str = "ProjectKodiak";
+pub const DEFAULT_LOOPBACK_PORT: u16 = 41338;
+pub const DEFAULT_RELAY_PORT: u16 = 41339;
 pub const MAX_COORD_BODY_BYTES: usize = 3_072;
 pub const MAX_METADATA_VALUE_BYTES: usize = 4_096;
+pub const MAX_CURSOR_METADATA_BYTES: usize = 2_048;
 pub const MAX_BLOB_CHUNK_CHARS: usize = 3_584;
-pub const MAX_BLOB_CHUNKS: usize = 512;
+pub const MAX_BLOB_CHUNKS: usize = 1_024;
 pub const MAX_DIFF_BYTES: usize = 512 * 1024;
 pub const MAX_SCREENSHOT_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_ACKED_IDS: usize = 128;
+pub const MAX_RECENT_ACKED_IDS: usize = 12;
+pub const MAX_ACKED_RANGES: usize = 48;
 pub const DEFAULT_LEASE_TTL_SECONDS: u64 = 900;
+pub const BLOB_RETENTION_SECONDS: u64 = 30 * 24 * 3600;
 pub const DEFAULT_TOKEN_TTL_SECONDS: u64 = 7 * 24 * 3600;
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -48,6 +53,17 @@ const COORD_DIR_NAME: &str = "coord";
 const BOARDS_DIR_NAME: &str = ".boards";
 const TOKENS_FILE_NAME: &str = "coord-tokens.json";
 const RUNTIME_FILE_NAME: &str = "coord-runtime.json";
+const PREFS_FILE_NAME: &str = "coord-preferences.json";
+const ASSIGNMENTS_FILE_NAME: &str = "coord-assignments.json";
+const EDITOR_LOCK_SUFFIXES: &[&str] = &[
+    ".swp",
+    ".swo",
+    "~",
+    "___jb_tmp___",
+    "___jb_old___",
+    ".lock",
+    ".lck",
+];
 
 const FORBIDDEN_EXECUTABLE_EXTS: &[&str] = &[
     "exe", "dll", "pdb", "bat", "cmd", "ps1", "vbs", "js", "msi", "sh", "py", "com", "scr",
@@ -235,6 +251,8 @@ pub struct CoordWarning {
 pub struct CoordMessage {
     pub message_id: String,
     pub seq: u64,
+    #[serde(default)]
+    pub origin_seq: u64,
     pub idempotency_key: String,
     pub project_id: String,
     pub sender: CoordSender,
@@ -269,8 +287,69 @@ pub struct ReadCursor {
     pub last_read_seq: u64,
     pub last_read_message_id: Option<String>,
     #[serde(default)]
-    pub acked_message_ids: Vec<String>,
+    pub acked_ranges: Vec<[u64; 2]>,
+    #[serde(default, alias = "ackedMessageIds")]
+    pub recent_acked_ids: Vec<String>,
     pub updated_at_utc: String,
+}
+
+impl ReadCursor {
+    pub fn mark_acked(&mut self, seq: u64, message_id: &str) {
+        if seq > 0 {
+            self.acked_ranges.push([seq, seq]);
+            self.compact_ranges();
+            self.last_read_seq = self
+                .acked_ranges
+                .first()
+                .filter(|r| r[0] <= 1)
+                .map(|r| r[1])
+                .unwrap_or(0);
+        }
+        self.last_read_message_id = Some(message_id.to_owned());
+        if !self.recent_acked_ids.iter().any(|id| id == message_id) {
+            self.recent_acked_ids.push(message_id.to_owned());
+            if self.recent_acked_ids.len() > MAX_RECENT_ACKED_IDS {
+                let drain = self.recent_acked_ids.len() - MAX_RECENT_ACKED_IDS;
+                self.recent_acked_ids.drain(0..drain);
+            }
+        }
+        self.updated_at_utc = format_utc_iso(now_epoch_secs());
+    }
+
+    pub fn compact_ranges(&mut self) {
+        if self.acked_ranges.is_empty() {
+            return;
+        }
+        self.acked_ranges.sort_by_key(|r| (r[0], r[1]));
+        let mut merged: Vec<[u64; 2]> = Vec::with_capacity(self.acked_ranges.len());
+        for range in self.acked_ranges.drain(..) {
+            if range[0] == 0 || range[1] < range[0] {
+                continue;
+            }
+            if let Some(last) = merged.last_mut() {
+                if range[0] <= last[1].saturating_add(1) {
+                    last[1] = last[1].max(range[1]);
+                    continue;
+                }
+            }
+            merged.push(range);
+        }
+        // Bound fragmented sparse ranges so serialized cursor JSON stays well under 2,048 bytes.
+        while merged.len() > MAX_ACKED_RANGES {
+            let tail = merged.pop().expect("len > MAX_ACKED_RANGES");
+            if let Some(prev) = merged.last_mut() {
+                prev[1] = prev[1].max(tail[1]);
+            }
+        }
+        self.acked_ranges = merged;
+    }
+
+    pub fn is_acked(&self, seq: u64, message_id: &str) -> bool {
+        if seq > 0 && self.acked_ranges.iter().any(|r| seq >= r[0] && seq <= r[1]) {
+            return true;
+        }
+        self.recent_acked_ids.iter().any(|id| id == message_id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -384,6 +463,10 @@ pub struct PatchProposal {
     pub reviewed_by: Option<String>,
     pub reviewed_at_utc: Option<String>,
     pub review_notes: Option<String>,
+    #[serde(default)]
+    pub closed_at_utc: Option<String>,
+    #[serde(default)]
+    pub closed_at_epoch_secs: Option<u64>,
     #[serde(default)]
     pub warnings: Vec<CoordWarning>,
 }
@@ -522,6 +605,106 @@ pub struct StageProposalResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CoordPreferences {
+    pub loopback_port: u16,
+    pub relay_enabled: bool,
+    pub relay_bind_addr: String,
+    pub relay_port: u16,
+}
+
+impl Default for CoordPreferences {
+    fn default() -> Self {
+        Self {
+            loopback_port: DEFAULT_LOOPBACK_PORT,
+            relay_enabled: false,
+            relay_bind_addr: "127.0.0.1".to_owned(),
+            relay_port: DEFAULT_RELAY_PORT,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortConflictDiagnostic {
+    pub code: String,
+    pub listener: String,
+    pub host: String,
+    pub port: u16,
+    pub address: String,
+    pub message: String,
+    pub remediation_hint: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListenerHealth {
+    pub loopback_state: String,
+    pub loopback_address: String,
+    pub relay_state: String,
+    pub relay_address: Option<String>,
+    pub relay_tls_pin: Option<String>,
+    #[serde(default)]
+    pub diagnostics: Vec<PortConflictDiagnostic>,
+    pub checked_at_utc: String,
+}
+
+impl Default for ListenerHealth {
+    fn default() -> Self {
+        Self {
+            loopback_state: "stopped".to_owned(),
+            loopback_address: String::new(),
+            relay_state: "disabled".to_owned(),
+            relay_address: None,
+            relay_tls_pin: None,
+            diagnostics: Vec::new(),
+            checked_at_utc: format_utc_iso(now_epoch_secs()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayCardAssignment {
+    pub card_id: String,
+    pub actor_id: String,
+    pub assigned_by: String,
+    pub assigned_at_utc: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnassignCutoffResult {
+    pub card_id: String,
+    pub actor_id: String,
+    pub purged_inbound: usize,
+    pub purged_outbound: usize,
+    pub released_presence: bool,
+    pub revoked_from_tokens: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlobGcReport {
+    pub scanned_proposals: usize,
+    pub protected_blobs: usize,
+    pub deleted_local_blobs: usize,
+    pub deleted_remote_keys: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageProposalRequest {
+    pub actor_id: String,
+    #[serde(default)]
+    pub expected_checksum_sha256: Option<String>,
+    #[serde(default)]
+    pub expected_base_revision: Option<String>,
+    #[serde(default)]
+    pub fail_after_write_index: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CoordRuntimeInfo {
     pub pid: u32,
     pub host: String,
@@ -532,6 +715,16 @@ pub struct CoordRuntimeInfo {
     pub relay_enabled: bool,
     pub relay_host: Option<String>,
     pub relay_port: Option<u16>,
+    #[serde(default)]
+    pub relay_tls_enabled: bool,
+    #[serde(default)]
+    pub relay_spki_pin: Option<String>,
+    #[serde(default)]
+    pub relay_grace_spki_pin: Option<String>,
+    #[serde(default)]
+    pub relay_grace_expires_at_utc: Option<String>,
+    #[serde(default)]
+    pub listener_health: ListenerHealth,
     pub started_at_utc: String,
 }
 
@@ -729,6 +922,7 @@ pub struct CoordSnapshot {
     pub presence: Vec<AgentPresence>,
     pub cursors: Vec<ReadCursor>,
     pub relay_queue: Vec<RelayQueueItem>,
+    pub assigned_relay_cards: Vec<RelayCardAssignment>,
     pub warnings: Vec<CoordWarning>,
     pub outbox_count: usize,
     pub tokens: Vec<ScopedAccessToken>,
@@ -812,6 +1006,34 @@ impl LoreCoordRemoteBackend {
     }
 }
 
+pub fn validate_metadata_envelope(key: &str, value: &str) -> Result<(), LoreCommandError> {
+    if !key.starts_with(COORD_METADATA_PREFIX) {
+        return Err(LoreCommandError::new(
+            "validation_failed",
+            format!("Refused non-coord metadata key: {key}"),
+        ));
+    }
+    if key.starts_with(COORD_CURSOR_PREFIX) && value.len() > MAX_CURSOR_METADATA_BYTES {
+        return Err(LoreCommandError::new(
+            "validation_failed",
+            format!(
+                "Cursor metadata envelope for {key} is {} bytes, exceeding {MAX_CURSOR_METADATA_BYTES}-byte limit",
+                value.len()
+            ),
+        ));
+    }
+    if value.len() > MAX_METADATA_VALUE_BYTES {
+        return Err(LoreCommandError::new(
+            "validation_failed",
+            format!(
+                "Coord metadata value for {key} is {} bytes, exceeding {MAX_METADATA_VALUE_BYTES}-byte limit",
+                value.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 impl CoordRemoteBackend for LoreCoordRemoteBackend {
     fn is_configured(&self) -> bool {
         LoreBoardMetadataBackend::for_repository(&self.repo_root).is_configured()
@@ -833,14 +1055,7 @@ impl CoordRemoteBackend for LoreCoordRemoteBackend {
     ) -> Result<(), String> {
         // Guard strictly: never touch non-coord keys and never call metadata_clear with empty vec.
         for (key, value) in &sets {
-            if !key.starts_with(COORD_METADATA_PREFIX) {
-                return Err(format!("Refused non-coord metadata write: {key}"));
-            }
-            if value.len() > MAX_METADATA_VALUE_BYTES {
-                return Err(format!(
-                    "Coord metadata value for {key} exceeds {MAX_METADATA_VALUE_BYTES} bytes"
-                ));
-            }
+            validate_metadata_envelope(key, value).map_err(|e| e.message)?;
         }
         let filtered_clears: Vec<String> = clears
             .into_iter()
@@ -923,14 +1138,7 @@ impl CoordRemoteBackend for DirectoryCoordRemoteBackend {
         }
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         for (key, value) in sets {
-            if !key.starts_with(COORD_METADATA_PREFIX) {
-                return Err(format!("Refused non-coord key: {key}"));
-            }
-            if value.len() > MAX_METADATA_VALUE_BYTES {
-                return Err(format!(
-                    "Coord metadata value for {key} exceeds {MAX_METADATA_VALUE_BYTES} bytes"
-                ));
-            }
+            validate_metadata_envelope(&key, &value).map_err(|e| e.message)?;
             write_resolved_file_atomically(&self.key_path(&key), value.as_bytes())
                 .map_err(|e| e.to_string())?;
         }
@@ -970,6 +1178,273 @@ pub fn runtime_file_path(config_dir: &Path) -> PathBuf {
 
 pub fn tokens_file_path(config_dir: &Path) -> PathBuf {
     config_dir.join(TOKENS_FILE_NAME)
+}
+
+pub fn preferences_file_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(PREFS_FILE_NAME)
+}
+
+pub fn assignments_file_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(ASSIGNMENTS_FILE_NAME)
+}
+
+pub fn load_coord_preferences(config_dir: &Path) -> CoordPreferences {
+    let mut prefs = fs::read_to_string(preferences_file_path(config_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str::<CoordPreferences>(&s).ok())
+        .unwrap_or_default();
+    if let Ok(port) = std::env::var("LORE_COORD_PORT") {
+        if let Ok(parsed) = port.trim().parse::<u16>() {
+            prefs.loopback_port = parsed;
+        }
+    }
+    if let Ok(addr) = std::env::var("LORE_COORD_RELAY_ADDR") {
+        if !addr.trim().is_empty() {
+            prefs.relay_bind_addr = addr.trim().to_owned();
+        }
+    }
+    if let Ok(port) = std::env::var("LORE_COORD_RELAY_PORT") {
+        if let Ok(parsed) = port.trim().parse::<u16>() {
+            prefs.relay_port = parsed;
+        }
+    }
+    prefs
+}
+
+pub fn save_coord_preferences(
+    config_dir: &Path,
+    prefs: &CoordPreferences,
+) -> Result<(), LoreCommandError> {
+    write_json_atomic(&preferences_file_path(config_dir), prefs)
+}
+
+pub fn probe_tcp_port_available(
+    listener_label: &str,
+    host: &str,
+    port: u16,
+) -> Result<(), PortConflictDiagnostic> {
+    if port == 0 {
+        return Ok(());
+    }
+    let address = format!("{host}:{port}");
+    match std::net::TcpListener::bind(&address) {
+        Ok(probe) => {
+            drop(probe);
+            Ok(())
+        }
+        Err(error) => {
+            let env_hint = if listener_label == "lan_relay" {
+                "LORE_COORD_RELAY_PORT / --relay-port"
+            } else {
+                "LORE_COORD_PORT / --port"
+            };
+            Err(PortConflictDiagnostic {
+                code: "PORT_IN_USE".to_owned(),
+                listener: listener_label.to_owned(),
+                host: host.to_owned(),
+                port,
+                address: address.clone(),
+                message: format!("PORT_IN_USE: {listener_label} listener cannot bind {address} ({error})"),
+                remediation_hint: format!(
+                    "Run `netstat -ano | findstr :{port}` to inspect the conflicting process, or override the port via {env_hint} or Coord settings."
+                ),
+            })
+        }
+    }
+}
+
+pub fn load_relay_assignments(config_dir: &Path) -> Vec<RelayCardAssignment> {
+    fs::read_to_string(assignments_file_path(config_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<RelayCardAssignment>>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn is_card_assigned_to_relay_actor(
+    config_dir: &Path,
+    token: &ScopedAccessToken,
+    card_id: &str,
+) -> bool {
+    let assignments = load_relay_assignments(config_dir);
+    let explicitly_assigned = assignments.iter().any(|a| {
+        a.actor_id.eq_ignore_ascii_case(&token.actor_id) && a.card_id.eq_ignore_ascii_case(card_id)
+    });
+    if explicitly_assigned {
+        return true;
+    }
+    token
+        .allowed_cards
+        .as_ref()
+        .is_some_and(|cards| cards.iter().any(|c| c.eq_ignore_ascii_case(card_id)))
+}
+
+pub fn assign_relay_card(
+    repo_root: &Path,
+    config_dir: &Path,
+    card_id: &str,
+    actor_id: &str,
+    assigned_by: &str,
+) -> Result<RelayCardAssignment, LoreCommandError> {
+    let _guard = lock_token_store();
+    let clean_card = sanitize_id_segment(card_id)?;
+    let clean_actor = sanitize_id_segment(actor_id)?;
+    let mut assignments = load_relay_assignments(config_dir);
+    if let Some(existing) = assignments.iter().find(|a| {
+        a.card_id.eq_ignore_ascii_case(&clean_card) && a.actor_id.eq_ignore_ascii_case(&clean_actor)
+    }) {
+        return Ok(existing.clone());
+    }
+    let entry = RelayCardAssignment {
+        card_id: clean_card.clone(),
+        actor_id: clean_actor.clone(),
+        assigned_by: assigned_by.to_owned(),
+        assigned_at_utc: format_utc_iso(now_epoch_secs()),
+    };
+    assignments.push(entry.clone());
+    write_json_atomic(&assignments_file_path(config_dir), &assignments)?;
+
+    // Mirror assignment into active LAN tokens for actor.
+    let mut tokens = load_tokens_unlocked(config_dir);
+    let mut changed_tokens = false;
+    for tok in &mut tokens {
+        if tok.transport == CoordTransport::LanRelay
+            && tok.revoked_at_utc.is_none()
+            && tok.actor_id.eq_ignore_ascii_case(&clean_actor)
+        {
+            let cards = tok.allowed_cards.get_or_insert_with(Vec::new);
+            if !cards.iter().any(|c| c.eq_ignore_ascii_case(&clean_card)) {
+                cards.push(clean_card.clone());
+                changed_tokens = true;
+            }
+        }
+    }
+    if changed_tokens {
+        write_json_atomic(&tokens_file_path(config_dir), &tokens)?;
+    }
+
+    let _ = append_audit_event(
+        repo_root,
+        assigned_by,
+        None,
+        None,
+        "relay.card_assigned",
+        Some(&clean_card),
+        Some(&clean_actor),
+        &format!("Assigned card {clean_card} to LAN actor {clean_actor}"),
+        &sha256_hex(format!("{clean_actor}:{clean_card}").as_bytes()),
+    );
+    Ok(entry)
+}
+
+pub fn unassign_relay_card(
+    repo_root: &Path,
+    config_dir: &Path,
+    card_id: &str,
+    actor_id: &str,
+    unassigned_by: &str,
+) -> Result<UnassignCutoffResult, LoreCommandError> {
+    let _guard = lock_token_store();
+    let clean_card = sanitize_id_segment(card_id)?;
+    let clean_actor = sanitize_id_segment(actor_id)?;
+
+    let mut assignments = load_relay_assignments(config_dir);
+    assignments.retain(|a| {
+        !(a.card_id.eq_ignore_ascii_case(&clean_card)
+            && a.actor_id.eq_ignore_ascii_case(&clean_actor))
+    });
+    write_json_atomic(&assignments_file_path(config_dir), &assignments)?;
+
+    // Remove card immediately from all LAN tokens for actor.
+    let mut tokens = load_tokens_unlocked(config_dir);
+    let mut revoked_from_tokens = 0usize;
+    for tok in &mut tokens {
+        if tok.transport == CoordTransport::LanRelay
+            && tok.actor_id.eq_ignore_ascii_case(&clean_actor)
+        {
+            match &mut tok.allowed_cards {
+                Some(cards) => {
+                    let before = cards.len();
+                    cards.retain(|c| !c.eq_ignore_ascii_case(&clean_card));
+                    if cards.len() != before {
+                        revoked_from_tokens += 1;
+                    }
+                }
+                None => {
+                    tok.allowed_cards = Some(Vec::new());
+                    revoked_from_tokens += 1;
+                }
+            }
+        }
+    }
+    write_json_atomic(&tokens_file_path(config_dir), &tokens)?;
+
+    // Purge any queued inbound/outbound relay items for that card immediately.
+    let relay_dir = coord_dir(repo_root, true)?.join("relay-queue");
+    let mut purged_inbound = 0usize;
+    let mut purged_outbound = 0usize;
+    if let Ok(entries) = fs::read_dir(&relay_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(item) = serde_json::from_str::<RelayQueueItem>(&raw) {
+                    let card_matches = item
+                        .card_id
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&clean_card));
+                    if card_matches
+                        && (item.direction == RelayDirection::Outbound
+                            || item.actor_id.eq_ignore_ascii_case(&clean_actor))
+                    {
+                        if fs::remove_file(&p).is_ok() {
+                            match item.direction {
+                                RelayDirection::Inbound => purged_inbound += 1,
+                                RelayDirection::Outbound => purged_outbound += 1,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Release active presence lease for that actor/card if held.
+    let mut released_presence = false;
+    let presence_path = coord_dir(repo_root, true)?
+        .join("presence")
+        .join(format!("{clean_actor}.json"));
+    if let Ok(raw) = fs::read_to_string(&presence_path) {
+        if let Ok(presence) = serde_json::from_str::<AgentPresence>(&raw) {
+            if presence.card_id.eq_ignore_ascii_case(&clean_card) {
+                released_presence = fs::remove_file(&presence_path).is_ok();
+            }
+        }
+    }
+
+    let _ = append_audit_event(
+        repo_root,
+        unassigned_by,
+        None,
+        None,
+        "relay.card_unassigned_cutoff",
+        Some(&clean_card),
+        Some(&clean_actor),
+        &format!(
+            "Cut off {clean_actor} from {clean_card}: purged {purged_inbound} inbound, {purged_outbound} outbound relay items, revoked from {revoked_from_tokens} token(s)"
+        ),
+        &sha256_hex(format!("cutoff:{clean_actor}:{clean_card}").as_bytes()),
+    );
+
+    Ok(UnassignCutoffResult {
+        card_id: clean_card,
+        actor_id: clean_actor,
+        purged_inbound,
+        purged_outbound,
+        released_presence,
+        revoked_from_tokens,
+    })
 }
 
 pub fn save_runtime_info(
@@ -2364,7 +2839,8 @@ pub fn get_or_default_cursor(repo_root: &Path, actor_id: &str) -> ReadCursor {
         project_id: DEFAULT_PROJECT_ID.to_owned(),
         last_read_seq: 0,
         last_read_message_id: None,
-        acked_message_ids: Vec::new(),
+        acked_ranges: Vec::new(),
+        recent_acked_ids: Vec::new(),
         updated_at_utc: format_utc_iso(now_epoch_secs()),
     }
 }
@@ -2392,6 +2868,10 @@ fn try_publish_or_queue(
 ) -> Result<String, LoreCommandError> {
     if !backend.is_configured() {
         return Ok("local_only".to_owned());
+    }
+    validate_metadata_envelope(&metadata_key, &payload_json)?;
+    for (k, v) in &blob_entries {
+        validate_metadata_envelope(k, v)?;
     }
     let mut sets = blob_entries.clone();
     sets.push((metadata_key.clone(), payload_json.clone()));
@@ -2524,11 +3004,19 @@ pub fn post_message(
     );
 
     let seq = next_seq_unlocked(repo_root)?;
+    let origin_seq = load_messages(repo_root)
+        .into_iter()
+        .filter(|m| m.sender.id.eq_ignore_ascii_case(&req.actor_id))
+        .map(|m| m.origin_seq)
+        .max()
+        .unwrap_or(0)
+        + 1;
     let message_id = generate_id("msg");
     let relayed_by = req.via_relay.as_ref().map(|r| r.relayed_by.clone());
     let message = CoordMessage {
         message_id: message_id.clone(),
         seq,
+        origin_seq,
         idempotency_key: idempotency_key.clone(),
         project_id,
         sender: CoordSender {
@@ -2619,25 +3107,12 @@ pub fn ack_message(
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     let safe_actor = sanitize_id_segment(actor_id)?;
     let mut cursor = get_or_default_cursor(repo_root, &safe_actor);
-    if let Some(msg) = load_messages(repo_root)
+    let matched_seq = load_messages(repo_root)
         .into_iter()
         .find(|m| m.message_id == message_id)
-    {
-        if msg.seq > cursor.last_read_seq {
-            cursor.last_read_seq = msg.seq;
-            cursor.last_read_message_id = Some(msg.message_id.clone());
-        }
-    } else {
-        cursor.last_read_message_id = Some(message_id.to_owned());
-    }
-    if !cursor.acked_message_ids.iter().any(|id| id == message_id) {
-        cursor.acked_message_ids.push(message_id.to_owned());
-        if cursor.acked_message_ids.len() > MAX_ACKED_IDS {
-            let drain = cursor.acked_message_ids.len() - MAX_ACKED_IDS;
-            cursor.acked_message_ids.drain(0..drain);
-        }
-    }
-    cursor.updated_at_utc = format_utc_iso(now_epoch_secs());
+        .map(|m| m.seq)
+        .unwrap_or(0);
+    cursor.mark_acked(matched_seq, message_id);
 
     let cursor_path = coord_dir(repo_root, true)?
         .join("cursors")
@@ -2647,6 +3122,7 @@ pub fn ack_message(
     let compact = serde_json::to_string(&cursor).map_err(|e| {
         LoreCommandError::new("coord_serialize_failed", format!("serialize cursor: {e}"))
     })?;
+    validate_metadata_envelope(&format!("{COORD_CURSOR_PREFIX}{safe_actor}"), &compact)?;
     let seq = cursor.last_read_seq;
     let _ = try_publish_or_queue(
         repo_root,
@@ -2680,9 +3156,14 @@ pub fn catchup_for_actor(
     since_seq_override: Option<u64>,
 ) -> CatchupBundle {
     let cursor = get_or_default_cursor(repo_root, actor_id);
-    let since_seq = since_seq_override.unwrap_or(cursor.last_read_seq);
     let messages = load_messages(repo_root);
-    let missed: Vec<CoordMessage> = messages.into_iter().filter(|m| m.seq > since_seq).collect();
+    let missed: Vec<CoordMessage> = match since_seq_override {
+        Some(since_seq) => messages.into_iter().filter(|m| m.seq > since_seq).collect(),
+        None => messages
+            .into_iter()
+            .filter(|m| !cursor.is_acked(m.seq, &m.message_id))
+            .collect(),
+    };
     let new_last_read_seq = missed
         .iter()
         .map(|m| m.seq)
@@ -2832,6 +3313,191 @@ pub fn update_claim(
         released: false,
         warnings,
         sync_status,
+    })
+}
+
+pub fn renew_claim(
+    repo_root: &Path,
+    backend: &mut dyn CoordRemoteBackend,
+    token_id: Option<&str>,
+    actor_id: &str,
+    card_id: Option<&str>,
+    ttl_seconds: Option<u64>,
+) -> Result<ClaimUpdateResult, LoreCommandError> {
+    let lock = lock_repo(repo_root);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let safe_actor = sanitize_id_segment(actor_id)?;
+    let presence_path = coord_dir(repo_root, true)?
+        .join("presence")
+        .join(format!("{safe_actor}.json"));
+    let raw = fs::read_to_string(&presence_path).map_err(|_| {
+        LoreCommandError::new(
+            "not_found",
+            format!("No active claim lease found for actor '{safe_actor}'"),
+        )
+    })?;
+    let mut presence: AgentPresence = serde_json::from_str(&raw).map_err(|e| {
+        LoreCommandError::new("coord_io_failed", format!("Corrupt presence JSON: {e}"))
+    })?;
+    if let Some(cid) = card_id {
+        if !cid.trim().is_empty() && !presence.card_id.eq_ignore_ascii_case(cid.trim()) {
+            return Err(LoreCommandError::new(
+                "not_found",
+                format!("Actor '{safe_actor}' does not hold a lease on card '{cid}'"),
+            ));
+        }
+    }
+    let now = now_epoch_secs();
+    let ttl = ttl_seconds.unwrap_or(DEFAULT_LEASE_TTL_SECONDS).max(60);
+    presence.updated_at_utc = format_utc_iso(now);
+    presence.lease_expires_at_utc = format_utc_iso(now + ttl);
+    write_json_atomic(&presence_path, &presence)?;
+    let compact = serde_json::to_string(&presence).map_err(|e| {
+        LoreCommandError::new("coord_serialize_failed", format!("serialize presence: {e}"))
+    })?;
+    let seq = next_seq_unlocked(repo_root)?;
+    let sync_status = try_publish_or_queue(
+        repo_root,
+        backend,
+        seq,
+        &format!("presence-renew:{safe_actor}:{seq}"),
+        &safe_actor,
+        "presence",
+        format!("{COORD_PRESENCE_PREFIX}{safe_actor}"),
+        compact,
+        Vec::new(),
+    )?;
+    let _ = append_audit_unlocked(
+        repo_root,
+        &safe_actor,
+        presence.via_relay_by.as_deref(),
+        token_id,
+        "claim.renewed",
+        Some(&presence.card_id),
+        Some(&safe_actor),
+        &format!("Renewed claim lease for {ttl}s"),
+        &sha256_hex(presence.lease_expires_at_utc.as_bytes()),
+    );
+    Ok(ClaimUpdateResult {
+        presence: Some(presence),
+        released: false,
+        warnings: Vec::new(),
+        sync_status,
+    })
+}
+
+fn collect_proposal_blob_hashes(proposal: &PatchProposal) -> HashSet<String> {
+    let mut set = HashSet::new();
+    if let Some(h) = &proposal.diff_blob_sha256 {
+        set.insert(h.clone());
+    }
+    for t in &proposal.test_evidence {
+        if let Some(h) = &t.log_blob_sha256 {
+            set.insert(h.clone());
+        }
+    }
+    for s in &proposal.screenshots {
+        if !s.blob_sha256.is_empty() {
+            set.insert(s.blob_sha256.clone());
+        }
+    }
+    set
+}
+
+/// Garbage-collects blobs belonging exclusively to closed/rejected proposals whose
+/// `closed_at_epoch_secs` is at least 30 days old. Never removes any blob referenced
+/// by an open (`pending` or `changes_requested`) proposal regardless of age.
+pub fn gc_expired_blobs(
+    repo_root: &Path,
+    backend: &mut dyn CoordRemoteBackend,
+    now_secs: u64,
+) -> Result<BlobGcReport, LoreCommandError> {
+    let lock = lock_repo(repo_root);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let proposals = load_proposals(repo_root);
+    let mut protected = HashSet::<String>::new();
+    let mut candidate_expired = HashSet::<String>::new();
+
+    for prop in &proposals {
+        let hashes = collect_proposal_blob_hashes(prop);
+        let is_open = matches!(
+            prop.review_state,
+            ProposalReviewState::Pending | ProposalReviewState::ChangesRequested
+        );
+        if is_open {
+            protected.extend(hashes);
+            continue;
+        }
+        match prop.closed_at_epoch_secs {
+            Some(closed_secs) if now_secs.saturating_sub(closed_secs) >= BLOB_RETENTION_SECONDS => {
+                candidate_expired.extend(hashes);
+            }
+            _ => {
+                protected.extend(hashes);
+            }
+        }
+    }
+
+    let expired: HashSet<String> = candidate_expired
+        .into_iter()
+        .filter(|h| !protected.contains(h))
+        .collect();
+
+    let blobs_dir = coord_dir(repo_root, true)?.join("blobs");
+    let mut deleted_local_blobs = 0usize;
+    for hash in &expired {
+        let path = blobs_dir.join(format!("{hash}.bin"));
+        if path.exists() && fs::remove_file(&path).is_ok() {
+            deleted_local_blobs += 1;
+        }
+    }
+
+    let mut deleted_remote_keys = 0usize;
+    if !expired.is_empty() && backend.is_configured() {
+        if let Ok(remote_entries) = backend.fetch_coord_entries() {
+            let clears: Vec<String> = remote_entries
+                .into_iter()
+                .filter_map(|(k, _)| {
+                    let rest = k.strip_prefix(COORD_BLOB_PREFIX)?;
+                    let (hash, _) = rest.split_once('/')?;
+                    expired.contains(hash).then_some(k)
+                })
+                .collect();
+            if !clears.is_empty() {
+                assert!(clears.iter().all(|k| k.starts_with(COORD_BLOB_PREFIX)));
+                if backend
+                    .apply_coord_mutations(Vec::new(), clears.clone())
+                    .is_ok()
+                {
+                    deleted_remote_keys = clears.len();
+                }
+            }
+        }
+    }
+
+    let _ = append_audit_unlocked(
+        repo_root,
+        "system",
+        None,
+        None,
+        "blobs.gc_completed",
+        None,
+        None,
+        &format!(
+            "Scanned {} proposal(s); protected {}; deleted {} local blob(s), {} remote chunk(s)",
+            proposals.len(),
+            protected.len(),
+            deleted_local_blobs,
+            deleted_remote_keys
+        ),
+        &sha256_hex(format!("{deleted_local_blobs}:{deleted_remote_keys}").as_bytes()),
+    );
+
+    Ok(BlobGcReport {
+        scanned_proposals: proposals.len(),
+        protected_blobs: protected.len(),
+        deleted_local_blobs,
+        deleted_remote_keys,
     })
 }
 
@@ -3084,12 +3750,21 @@ pub fn propose_patch(
         reviewed_by: None,
         reviewed_at_utc: None,
         review_notes: None,
+        closed_at_utc: None,
+        closed_at_epoch_secs: None,
         warnings: warnings.clone(),
     };
 
     let message = CoordMessage {
         message_id: message_id.clone(),
         seq,
+        origin_seq: load_messages(repo_root)
+            .into_iter()
+            .filter(|m| m.sender.id.eq_ignore_ascii_case(&req.actor_id))
+            .map(|m| m.origin_seq)
+            .max()
+            .unwrap_or(0)
+            + 1,
         idempotency_key: idempotency_key.clone(),
         project_id: DEFAULT_PROJECT_ID.to_owned(),
         sender,
@@ -3131,7 +3806,7 @@ pub fn propose_patch(
     );
     save_idempotency_map(repo_root, &idem_map)?;
 
-    // Build compact remote proposal manifest (< 4096 bytes; large diff/screenshots ride in blob chunks).
+    // Build compact remote proposal manifest (guaranteed <= 4,096 bytes; large payloads ride in blob chunks).
     let mut remote_prop = proposal.clone();
     if remote_prop.diff_blob_sha256.is_some() {
         remote_prop.unified_diff = String::new();
@@ -3139,9 +3814,29 @@ pub fn propose_patch(
     for s in &mut remote_prop.screenshots {
         s.data_uri = None;
     }
-    let prop_json = serde_json::to_string(&remote_prop).map_err(|e| {
+    let mut prop_json = serde_json::to_string(&remote_prop).map_err(|e| {
         LoreCommandError::new("coord_serialize_failed", format!("serialize proposal: {e}"))
     })?;
+    if prop_json.len() > MAX_METADATA_VALUE_BYTES {
+        if !remote_prop.unified_diff.is_empty() {
+            let hash = store_blob_local(repo_root, remote_prop.unified_diff.as_bytes())?;
+            blob_entries.extend(encode_blob_chunks(
+                &hash,
+                remote_prop.unified_diff.as_bytes(),
+            )?);
+            remote_prop.diff_blob_sha256 = Some(hash);
+            remote_prop.unified_diff = String::new();
+        }
+        for t in &mut remote_prop.test_evidence {
+            if t.log_excerpt.len() > 160 {
+                t.log_excerpt.truncate(160);
+            }
+        }
+        prop_json = serde_json::to_string(&remote_prop).map_err(|e| {
+            LoreCommandError::new("coord_serialize_failed", format!("serialize proposal: {e}"))
+        })?;
+    }
+    validate_metadata_envelope(&format!("{COORD_PROPOSAL_PREFIX}{proposal_id}"), &prop_json)?;
     let sync_status = try_publish_or_queue(
         repo_root,
         backend,
@@ -3224,8 +3919,23 @@ pub fn review_proposal(
 
     proposal.review_state = req.decision;
     proposal.reviewed_by = Some(req.actor_id.clone());
-    proposal.reviewed_at_utc = Some(format_utc_iso(now_epoch_secs()));
+    let now_secs = now_epoch_secs();
+    let now_iso = format_utc_iso(now_secs);
+    proposal.reviewed_at_utc = Some(now_iso.clone());
     proposal.review_notes = Some(req.notes.clone());
+    match req.decision {
+        ProposalReviewState::Rejected => {
+            proposal.closed_at_utc = Some(now_iso);
+            proposal.closed_at_epoch_secs = Some(now_secs);
+        }
+        ProposalReviewState::Pending | ProposalReviewState::ChangesRequested => {
+            proposal.closed_at_utc = None;
+            proposal.closed_at_epoch_secs = None;
+        }
+        ProposalReviewState::ApprovedForHandoff => {
+            // Closed timestamp is stamped when staging/handoff completes (or stays open until then).
+        }
+    }
     write_json_atomic(&prop_path, &proposal)?;
 
     let mut remote_prop = proposal.clone();
@@ -3267,16 +3977,67 @@ pub fn review_proposal(
     Ok(proposal)
 }
 
-/// Safely stages an approved PatchProposal into the workspace without ever auto-merging,
-/// auto-committing, auto-pushing, or executing shell commands.
-/// Always snapshots existing target files to `.boards/coord/backups/<timestamp>_<proposalId>/`.
-/// Refuses destructive overwrites when any target file has unsaved/dirty local edits.
+fn has_editor_swap_or_lock(abs_target: &Path) -> Option<String> {
+    let parent = abs_target.parent()?;
+    let file_name = abs_target.file_name()?.to_str()?;
+    for suffix in EDITOR_LOCK_SUFFIXES {
+        let candidate = parent.join(format!("{file_name}{suffix}"));
+        if candidate.exists() {
+            return Some(candidate.to_string_lossy().to_string());
+        }
+        let dot_candidate = parent.join(format!(".{file_name}{suffix}"));
+        if dot_candidate.exists() {
+            return Some(dot_candidate.to_string_lossy().to_string());
+        }
+    }
+    let office_tilde = parent.join(format!("~${file_name}"));
+    if office_tilde.exists() {
+        return Some(office_tilde.to_string_lossy().to_string());
+    }
+    None
+}
+
+fn file_stat_fingerprint(path: &Path) -> Option<(u64, u128, String)> {
+    let meta = fs::metadata(path).ok()?;
+    let bytes = fs::read(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime, sha256_hex(&bytes)))
+}
+
+/// Safely stages an approved PatchProposal with strict hash+base verification, TOCTOU
+/// and editor-lock/dirty-file blocking, pre-transaction backups, and all-or-nothing rollback.
+/// Never auto-commits, auto-merges, auto-pushes, or executes shell commands.
 pub fn stage_patch_proposal(
     repo_root: &Path,
     actor_id: &str,
     token_id: Option<&str>,
     proposal_id: &str,
 ) -> Result<StageProposalResult, LoreCommandError> {
+    stage_patch_proposal_with_options(
+        repo_root,
+        token_id,
+        proposal_id,
+        StageProposalRequest {
+            actor_id: actor_id.to_owned(),
+            expected_checksum_sha256: None,
+            expected_base_revision: None,
+            fail_after_write_index: None,
+        },
+    )
+}
+
+pub fn stage_patch_proposal_with_options(
+    repo_root: &Path,
+    token_id: Option<&str>,
+    proposal_id: &str,
+    req: StageProposalRequest,
+) -> Result<StageProposalResult, LoreCommandError> {
+    let actor_id = req.actor_id.as_str();
     let lock = lock_repo(repo_root);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     let safe_id = sanitize_id_segment(proposal_id)?;
@@ -3286,17 +4047,22 @@ pub fn stage_patch_proposal(
     let raw = fs::read_to_string(&prop_path).map_err(|_| {
         LoreCommandError::new("not_found", format!("Proposal '{safe_id}' not found"))
     })?;
-    let proposal: PatchProposal = serde_json::from_str(&raw).map_err(|e| {
+    let mut proposal: PatchProposal = serde_json::from_str(&raw).map_err(|e| {
         LoreCommandError::new("coord_io_failed", format!("Corrupt proposal JSON: {e}"))
     })?;
 
+    // 1. Strict approved_for_handoff gate.
     if proposal.review_state != ProposalReviewState::ApprovedForHandoff {
         return Err(LoreCommandError::new(
-            "validation_failed",
-            "Only proposals with reviewState 'approved_for_handoff' can be staged",
+            "proposal_not_approved",
+            format!(
+                "Proposal '{safe_id}' is {:?}; staging requires 'approved_for_handoff'",
+                proposal.review_state
+            ),
         ));
     }
 
+    // 2. Cryptographic checksum + base revision gate.
     let expected_checksum = compute_proposal_checksum(
         &proposal.base_revision,
         &proposal.unified_diff,
@@ -3304,9 +4070,45 @@ pub fn stage_patch_proposal(
     );
     if !expected_checksum.eq_ignore_ascii_case(&proposal.checksum_sha256) {
         return Err(LoreCommandError::new(
-            "checksum_mismatch",
-            "Proposal checksum verification failed; refusing to stage",
+            "patch_hash_or_base_mismatch",
+            "Stored proposal checksum does not match recomputed diff + manifest hash",
         ));
+    }
+    if let Some(caller_hash) = req.expected_checksum_sha256.as_deref() {
+        if !caller_hash.trim().is_empty()
+            && !caller_hash
+                .trim()
+                .eq_ignore_ascii_case(&proposal.checksum_sha256)
+        {
+            return Err(LoreCommandError::new(
+                "patch_hash_or_base_mismatch",
+                "Expected checksumSha256 does not match approved proposal checksum",
+            ));
+        }
+    }
+    if let Some(caller_base) = req.expected_base_revision.as_deref() {
+        if !caller_base.trim().is_empty() && !revisions_match(caller_base, &proposal.base_revision)
+        {
+            return Err(LoreCommandError::new(
+                "patch_hash_or_base_mismatch",
+                "Expected baseRevision does not match approved proposal baseRevision",
+            ));
+        }
+    }
+    let current_head = resolve_branch_head_revision(repo_root);
+    if let Some(head) = current_head.as_deref() {
+        if !proposal.base_revision.trim().is_empty()
+            && !revisions_match(&proposal.base_revision, head)
+        {
+            return Err(LoreCommandError::new(
+                "patch_hash_or_base_mismatch",
+                format!(
+                    "Proposal baseRevision '{}' does not match branch HEAD '{}'",
+                    short_rev(&proposal.base_revision),
+                    short_rev(head)
+                ),
+            ));
+        }
     }
 
     let patches = parse_unified_diff(&proposal.unified_diff)?;
@@ -3317,15 +4119,11 @@ pub fn stage_patch_proposal(
         ));
     }
 
-    let backup_dir = coord_dir(repo_root, true)?.join("backups").join(format!(
-        "{}_{}",
-        now_epoch_millis(),
-        safe_id
-    ));
+    let tx_id = format!("{}_{}", now_epoch_millis(), safe_id);
+    let backup_dir = coord_dir(repo_root, true)?.join("backups").join(&tx_id);
     fs::create_dir_all(&backup_dir)
         .map_err(|e| LoreCommandError::new("coord_io_failed", format!("create backup dir: {e}")))?;
 
-    // Check explicit dirty-files list (optional marker for tests / editors).
     let dirty_marker_path = coord_dir(repo_root, true)?.join("dirty_files.json");
     let explicit_dirty: HashSet<String> = fs::read_to_string(&dirty_marker_path)
         .ok()
@@ -3337,34 +4135,53 @@ pub fn stage_patch_proposal(
         })
         .unwrap_or_default();
 
+    struct PlannedWrite {
+        rel_path: String,
+        abs_path: PathBuf,
+        original_bytes: Option<Vec<u8>>,
+        original_fingerprint: Option<(u64, u128, String)>,
+        updated_content: String,
+    }
+
     let mut dirty_paths = Vec::new();
-    let mut planned_writes: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut lock_hits = Vec::new();
+    let mut planned_writes: Vec<PlannedWrite> = Vec::new();
     let mut backed_up_files = Vec::new();
 
     for patch in &patches {
         let abs = repo_root.join(&patch.path);
         ensure_not_symlink(&abs)?;
-        let original = if abs.exists() {
-            let content = fs::read_to_string(&abs).map_err(|e| {
+        if let Some(lock_file) = has_editor_swap_or_lock(&abs) {
+            lock_hits.push(lock_file);
+            dirty_paths.push(patch.path.clone());
+            continue;
+        }
+        let (original_bytes, original_text, original_fingerprint) = if abs.exists() {
+            let bytes = fs::read(&abs).map_err(|e| {
                 LoreCommandError::new(
                     "coord_io_failed",
                     format!("Failed to read workspace file {}: {e}", abs.display()),
                 )
             })?;
-            // Snapshot original file before doing anything else.
+            let text = String::from_utf8(bytes.clone()).map_err(|_| {
+                LoreCommandError::new(
+                    "validation_failed",
+                    format!("Target file '{}' is not valid UTF-8", patch.path),
+                )
+            })?;
             let backup_file = backup_dir.join(&patch.path);
             if let Some(parent) = backup_file.parent() {
                 fs::create_dir_all(parent).map_err(|e| {
                     LoreCommandError::new("coord_io_failed", format!("backup mkdir: {e}"))
                 })?;
             }
-            write_resolved_file_atomically(&backup_file, content.as_bytes()).map_err(|e| {
+            write_resolved_file_atomically(&backup_file, &bytes).map_err(|e| {
                 LoreCommandError::new("coord_io_failed", format!("backup write: {e}"))
             })?;
             backed_up_files.push(patch.path.clone());
-            Some(content)
+            (Some(bytes), Some(text), file_stat_fingerprint(&abs))
         } else {
-            None
+            (None, None, None)
         };
 
         if explicit_dirty.contains(&patch.path.to_ascii_lowercase()) {
@@ -3372,7 +4189,7 @@ pub fn stage_patch_proposal(
             continue;
         }
 
-        match apply_file_patch(original.as_deref(), patch) {
+        match apply_file_patch(original_text.as_deref(), patch) {
             Ok(updated) => {
                 let validation = validate_merged_file(&patch.path, &updated);
                 if !validation.valid {
@@ -3386,24 +4203,30 @@ pub fn stage_patch_proposal(
                         format!("Refused to stage '{}': {first_err}", patch.path),
                     ));
                 }
-                planned_writes.push((patch.path.clone(), abs, updated));
+                planned_writes.push(PlannedWrite {
+                    rel_path: patch.path.clone(),
+                    abs_path: abs,
+                    original_bytes,
+                    original_fingerprint,
+                    updated_content: updated,
+                });
             }
             Err(_) => {
-                // Pre-image diverged (dirty unsaved local edits or stale base). Preserve untouched!
                 dirty_paths.push(patch.path.clone());
             }
         }
     }
 
     let manifest = serde_json::json!({
+        "txId": tx_id,
         "proposalId": proposal.proposal_id,
         "backedUpFiles": backed_up_files,
         "dirtyPaths": dirty_paths,
+        "lockHits": lock_hits,
         "createdAtUtc": format_utc_iso(now_epoch_secs()),
     });
-    let _ = write_json_atomic(&backup_dir.join("manifest.json"), &manifest);
+    let _ = write_json_atomic(&backup_dir.join("tx-manifest.json"), &manifest);
 
-    let current_head = resolve_branch_head_revision(repo_root);
     let warnings = compute_coord_warnings(
         repo_root,
         Some(&proposal.card_id),
@@ -3428,7 +4251,7 @@ pub fn stage_patch_proposal(
             Some(&proposal.card_id),
             Some(&safe_id),
             &format!(
-                "Preserved dirty file(s) untouched: {}; exported patch for manual apply",
+                "Preserved dirty/locked file(s) untouched: {}; exported patch",
                 dirty_paths.join(", ")
             ),
             &proposal.checksum_sha256,
@@ -3445,21 +4268,83 @@ pub fn stage_patch_proposal(
         });
     }
 
-    let mut staged_paths = Vec::new();
-    for (rel_path, abs_path, content) in planned_writes {
-        if let Some(parent) = abs_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                LoreCommandError::new("coord_io_failed", format!("create parent dir: {e}"))
-            })?;
+    // 3. TOCTOU re-check immediately before committing the first workspace byte.
+    for item in &planned_writes {
+        let now_fp = file_stat_fingerprint(&item.abs_path);
+        if now_fp != item.original_fingerprint {
+            return Err(LoreCommandError::new(
+                "toctou_workspace_modified",
+                format!(
+                    "Workspace file '{}' changed during preflight; staging aborted before writes",
+                    item.rel_path
+                ),
+            ));
         }
-        write_resolved_file_atomically(&abs_path, content.as_bytes()).map_err(|e| {
-            LoreCommandError::new(
-                "coord_io_failed",
-                format!("Failed to write staged file {}: {e}", abs_path.display()),
-            )
-        })?;
-        staged_paths.push(rel_path);
     }
+
+    // 4. All-or-nothing transactional write with automatic full rollback on any failure.
+    let mut written_existing: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut created_new: Vec<PathBuf> = Vec::new();
+    let mut staged_paths = Vec::new();
+    let mut tx_err: Option<String> = None;
+
+    for (idx, item) in planned_writes.into_iter().enumerate() {
+        if let Some(parent) = item.abs_path.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                tx_err = Some(format!("create parent dir for {}: {e}", item.rel_path));
+                break;
+            }
+        }
+        match write_resolved_file_atomically(&item.abs_path, item.updated_content.as_bytes()) {
+            Ok(()) => {
+                if let Some(orig) = item.original_bytes {
+                    written_existing.push((item.abs_path, orig));
+                } else {
+                    created_new.push(item.abs_path);
+                }
+                staged_paths.push(item.rel_path);
+            }
+            Err(e) => {
+                tx_err = Some(format!("write failed for {}: {e}", item.rel_path));
+                break;
+            }
+        }
+        if req.fail_after_write_index == Some(idx) {
+            tx_err = Some(format!(
+                "Simulated mid-transaction failure after file index {idx}"
+            ));
+            break;
+        }
+    }
+
+    if let Some(reason) = tx_err {
+        for (path, orig_bytes) in written_existing.into_iter().rev() {
+            let _ = write_resolved_file_atomically(&path, &orig_bytes);
+        }
+        for path in created_new.into_iter().rev() {
+            let _ = fs::remove_file(&path);
+        }
+        let _ = append_audit_unlocked(
+            repo_root,
+            actor_id,
+            None,
+            token_id,
+            "proposal.stage_rolled_back",
+            Some(&proposal.card_id),
+            Some(&safe_id),
+            &format!("Transaction {tx_id} rolled back cleanly: {reason}"),
+            &proposal.checksum_sha256,
+        );
+        return Err(LoreCommandError::new(
+            "stage_transaction_rolled_back",
+            format!("Patch staging rolled back with zero partial edits: {reason}"),
+        ));
+    }
+
+    let now_secs = now_epoch_secs();
+    proposal.closed_at_utc = Some(format_utc_iso(now_secs));
+    proposal.closed_at_epoch_secs = Some(now_secs);
+    let _ = write_json_atomic(&prop_path, &proposal);
 
     let _ = append_audit_unlocked(
         repo_root,
@@ -3470,7 +4355,7 @@ pub fn stage_patch_proposal(
         Some(&proposal.card_id),
         Some(&safe_id),
         &format!(
-            "Safely staged {} file(s) with backup (no auto-commit/merge/push)",
+            "Safely staged {} file(s) with backup tx {tx_id} (no auto-commit/merge/push)",
             staged_paths.len()
         ),
         &proposal.checksum_sha256,
@@ -3571,6 +4456,9 @@ pub fn decide_relay_item(
     let action = match (item.direction, approve) {
         (RelayDirection::Inbound, true) => "relay.inbound.approved",
         (RelayDirection::Inbound, false) => "relay.inbound.rejected",
+        (RelayDirection::Outbound, true) if decided_by.starts_with("auto-mirror:") => {
+            "relay.outbound.auto_mirrored"
+        }
         (RelayDirection::Outbound, true) => "relay.outbound.approved",
         (RelayDirection::Outbound, false) => "relay.outbound.rejected",
     };
@@ -3804,6 +4692,7 @@ pub fn sync_coord(
     let mut pulled_proposals = 0usize;
     let mut pulled_presence = 0usize;
     let mut deduplicated = 0usize;
+    let mut incoming_messages: Vec<CoordMessage> = Vec::new();
 
     for (key, value) in remote_entries {
         if key.starts_with(COORD_MSG_PREFIX) {
@@ -3818,15 +4707,7 @@ pub fn sync_coord(
                 deduplicated += 1;
                 continue;
             }
-            write_json_atomic(&msg_path, &msg)?;
-            idem_map.insert(
-                ik,
-                IdempotencyRecord {
-                    object_id: msg.message_id.clone(),
-                    payload_sha256: sha256_hex(msg.body.as_bytes()),
-                },
-            );
-            pulled_messages += 1;
+            incoming_messages.push(msg);
         } else if key.starts_with(COORD_PROPOSAL_PREFIX) {
             let Ok(mut prop) = serde_json::from_str::<PatchProposal>(&value) else {
                 continue;
@@ -3887,6 +4768,36 @@ pub fn sync_coord(
         }
     }
 
+    // Assign strictly contiguous local ingest sequence numbers so concurrent offline
+    // writers flushing out of order never jump past a reader's cursor or leave seq gaps.
+    incoming_messages.sort_by(|a, b| {
+        a.created_at_utc
+            .cmp(&b.created_at_utc)
+            .then_with(|| a.sender.id.cmp(&b.sender.id))
+            .then_with(|| a.origin_seq.cmp(&b.origin_seq))
+            .then_with(|| a.message_id.cmp(&b.message_id))
+    });
+    for mut msg in incoming_messages {
+        let ik = idempotency_lookup_key(&msg.project_id, &msg.sender.id, &msg.idempotency_key);
+        if idem_map.contains_key(&ik) {
+            deduplicated += 1;
+            continue;
+        }
+        msg.seq = next_seq_unlocked(repo_root)?;
+        let msg_path = coord
+            .join("messages")
+            .join(format!("{}.json", msg.message_id));
+        write_json_atomic(&msg_path, &msg)?;
+        idem_map.insert(
+            ik,
+            IdempotencyRecord {
+                object_id: msg.message_id.clone(),
+                payload_sha256: sha256_hex(msg.body.as_bytes()),
+            },
+        );
+        pulled_messages += 1;
+    }
+
     save_idempotency_map(repo_root, &idem_map)?;
     Ok(CoordSyncResult {
         sync_state: "synced".to_owned(),
@@ -3917,9 +4828,13 @@ pub fn build_snapshot(repo_root: &Path, config_dir: Option<&Path>) -> CoordSnaps
     let cfg = config_dir
         .map(Path::to_path_buf)
         .or_else(|| resolve_config_dir(None).ok());
-    let (tokens, server_runtime) = match cfg {
-        Some(dir) => (list_tokens(&dir), load_runtime_info(&dir)),
-        None => (Vec::new(), None),
+    let (tokens, server_runtime, assigned_relay_cards) = match cfg {
+        Some(dir) => (
+            list_tokens(&dir),
+            load_runtime_info(&dir),
+            load_relay_assignments(&dir),
+        ),
+        None => (Vec::new(), None, Vec::new()),
     };
     CoordSnapshot {
         project_id: DEFAULT_PROJECT_ID.to_owned(),
@@ -3929,6 +4844,7 @@ pub fn build_snapshot(repo_root: &Path, config_dir: Option<&Path>) -> CoordSnaps
         presence,
         cursors,
         relay_queue,
+        assigned_relay_cards,
         warnings,
         outbox_count,
         tokens,
@@ -4103,7 +5019,14 @@ mod tests {
         )
         .unwrap();
 
-        // Simulate unsaved local dirty edit in workspace.
+        // Stale base revision must be rejected with patch_hash_or_base_mismatch before touching files.
+        let stale_err =
+            stage_patch_proposal(repo.path(), "shawn", None, &proposed.proposal.proposal_id)
+                .expect_err("stale base must be refused");
+        assert_eq!(stale_err.code, "patch_hash_or_base_mismatch");
+
+        // Align head with proposal base, then verify dirty unsaved edits are preserved untouched.
+        set_branch_head_override(repo.path(), "old_rev_11111111").unwrap();
         let dirty_content =
             "void TickHitch()\n{\n    float Damp = 9.9f; // local unsaved experiment\n}\n";
         fs::write(&target, dirty_content).unwrap();
@@ -4115,6 +5038,409 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), dirty_content);
         assert!(Path::new(&staged.backup_dir).exists());
         assert!(staged.exported_patch_path.is_some());
+    }
+
+    #[test]
+    fn stage_transaction_hash_base_gate_editor_lock_and_all_or_nothing_rollback() {
+        let repo = temp_dir_on_d("tx-stage");
+        let mut backend = DirectoryCoordRemoteBackend::new(temp_dir_on_d("tx-remote").keep());
+        let src_dir = repo.path().join("Source/ProjectKodiak/Vehicle");
+        fs::create_dir_all(&src_dir).unwrap();
+        let file_a = src_dir.join("Axle.cpp");
+        let file_b = src_dir.join("Brake.cpp");
+        let orig_a = "void UpdateAxle()\n{\n    int Mode = 1;\n}\n";
+        fs::write(&file_a, orig_a).unwrap();
+        set_branch_head_override(repo.path(), "base_rev_aaaa1111").unwrap();
+
+        let diff = "--- a/Source/ProjectKodiak/Vehicle/Axle.cpp\n+++ b/Source/ProjectKodiak/Vehicle/Axle.cpp\n@@ -1,4 +1,4 @@\n void UpdateAxle()\n {\n-    int Mode = 1;\n+    int Mode = 2;\n }\n--- /dev/null\n+++ b/Source/ProjectKodiak/Vehicle/Brake.cpp\n@@ -0,0 +1,4 @@\n+void UpdateBrake()\n+{\n+    int Mode = 3;\n+}\n";
+        let proposed = propose_patch(
+            repo.path(),
+            &mut backend,
+            None,
+            ProposePatchRequest {
+                actor_id: "hannah-codex".to_owned(),
+                actor_kind: ActorKind::Agent,
+                display_name: None,
+                via_relay: None,
+                idempotency_key: Some("tx-prop-1".to_owned()),
+                card_id: "KOD-200".to_owned(),
+                branch: "main".to_owned(),
+                base_revision: "base_rev_aaaa1111".to_owned(),
+                title: "Two-file axle + brake patch".to_owned(),
+                summary: "Transactional staging test".to_owned(),
+                unified_diff: diff.to_owned(),
+                checksum_sha256: None,
+                binary_manifest: Vec::new(),
+                test_evidence: Vec::new(),
+                screenshots: Vec::new(),
+            },
+        )
+        .unwrap();
+        let prop_id = &proposed.proposal.proposal_id;
+        let checksum = &proposed.proposal.checksum_sha256;
+
+        // Pending proposal must fail with proposal_not_approved.
+        let pending_err = stage_patch_proposal(repo.path(), "shawn", None, prop_id)
+            .expect_err("pending proposal rejected");
+        assert_eq!(pending_err.code, "proposal_not_approved");
+
+        // changes_requested proposal must also fail.
+        review_proposal(
+            repo.path(),
+            &mut backend,
+            None,
+            prop_id,
+            ReviewProposalRequest {
+                actor_id: "shawn".to_owned(),
+                decision: ProposalReviewState::ChangesRequested,
+                notes: "Needs review".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            stage_patch_proposal(repo.path(), "shawn", None, prop_id)
+                .unwrap_err()
+                .code,
+            "proposal_not_approved"
+        );
+
+        // Approve, then reject mismatched caller checksum or base.
+        review_proposal(
+            repo.path(),
+            &mut backend,
+            None,
+            prop_id,
+            ReviewProposalRequest {
+                actor_id: "shawn".to_owned(),
+                decision: ProposalReviewState::ApprovedForHandoff,
+                notes: "OK".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            stage_patch_proposal_with_options(
+                repo.path(),
+                None,
+                prop_id,
+                StageProposalRequest {
+                    actor_id: "shawn".to_owned(),
+                    expected_checksum_sha256: Some("0".repeat(64)),
+                    expected_base_revision: Some("base_rev_aaaa1111".to_owned()),
+                    fail_after_write_index: None,
+                },
+            )
+            .unwrap_err()
+            .code,
+            "patch_hash_or_base_mismatch"
+        );
+
+        // Active editor swap file must block staging without altering target file.
+        let swp = src_dir.join(".Axle.cpp.swp");
+        fs::write(&swp, b"vim-swap").unwrap();
+        let locked = stage_patch_proposal_with_options(
+            repo.path(),
+            None,
+            prop_id,
+            StageProposalRequest {
+                actor_id: "shawn".to_owned(),
+                expected_checksum_sha256: Some(checksum.clone()),
+                expected_base_revision: Some("base_rev_aaaa1111".to_owned()),
+                fail_after_write_index: None,
+            },
+        )
+        .unwrap();
+        assert!(!locked.staged);
+        assert!(locked.dirty_preserved);
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), orig_a);
+        assert!(!file_b.exists());
+        fs::remove_file(&swp).unwrap();
+
+        // Mid-batch failure after writing both files must roll back file_a and remove new file_b.
+        let tx_err = stage_patch_proposal_with_options(
+            repo.path(),
+            None,
+            prop_id,
+            StageProposalRequest {
+                actor_id: "shawn".to_owned(),
+                expected_checksum_sha256: Some(checksum.clone()),
+                expected_base_revision: Some("base_rev_aaaa1111".to_owned()),
+                fail_after_write_index: Some(1),
+            },
+        )
+        .expect_err("simulated mid-batch failure");
+        assert_eq!(tx_err.code, "stage_transaction_rolled_back");
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), orig_a);
+        assert!(!file_b.exists());
+
+        // Clean staging succeeds and stamps closed_at_epoch_secs for 30-day retention.
+        let ok = stage_patch_proposal_with_options(
+            repo.path(),
+            None,
+            prop_id,
+            StageProposalRequest {
+                actor_id: "shawn".to_owned(),
+                expected_checksum_sha256: Some(checksum.clone()),
+                expected_base_revision: Some("base_rev_aaaa1111".to_owned()),
+                fail_after_write_index: None,
+            },
+        )
+        .unwrap();
+        assert!(ok.staged);
+        assert!(fs::read_to_string(&file_a).unwrap().contains("Mode = 2"));
+        assert!(file_b.exists());
+        let saved_prop = load_proposals(repo.path())
+            .into_iter()
+            .find(|p| p.proposal_id == *prop_id)
+            .unwrap();
+        assert!(saved_prop.closed_at_epoch_secs.is_some());
+    }
+
+    #[test]
+    fn cursor_compaction_2mib_screenshot_and_30d_blob_gc() {
+        let remote_dir = temp_dir_on_d("blob2m-remote");
+        let repo_a = temp_dir_on_d("blob2m-a");
+        let repo_b = temp_dir_on_d("blob2m-b");
+        let mut backend = DirectoryCoordRemoteBackend::new(remote_dir.path());
+
+        // 1) Compact ReadCursor stays well below 2,048 bytes after 600 acked msg_<ulid> messages.
+        let mut cursor = get_or_default_cursor(repo_a.path(), "shawn-codex");
+        for seq in (1..=600u64).rev() {
+            cursor.mark_acked(seq, &generate_id("msg"));
+        }
+        let cursor_json = serde_json::to_string(&cursor).unwrap();
+        assert!(
+            cursor_json.len() <= MAX_CURSOR_METADATA_BYTES,
+            "cursor json len {} exceeded {MAX_CURSOR_METADATA_BYTES}",
+            cursor_json.len()
+        );
+        assert_eq!(cursor.last_read_seq, 600);
+        assert_eq!(cursor.acked_ranges, vec![[1, 600]]);
+        assert!(cursor.recent_acked_ids.len() <= MAX_RECENT_ACKED_IDS);
+        validate_metadata_envelope(&format!("{COORD_CURSOR_PREFIX}shawn-codex"), &cursor_json)
+            .unwrap();
+
+        // 2) Full 2 MiB (2,097,152-byte) high-entropy uncompressible PNG screenshot round-trips cleanly.
+        let mut random_png = vec![0u8; 2 * 1024 * 1024];
+        random_png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        SystemRandom::new().fill(&mut random_png[8..]).unwrap();
+        let expected_sha = sha256_hex(&random_png);
+
+        let proposed = propose_patch(
+            repo_a.path(),
+            &mut backend,
+            None,
+            ProposePatchRequest {
+                actor_id: "hannah-codex".to_owned(),
+                actor_kind: ActorKind::Agent,
+                display_name: None,
+                via_relay: None,
+                idempotency_key: Some("prop-2mib".to_owned()),
+                card_id: "KOD-300".to_owned(),
+                branch: "main".to_owned(),
+                base_revision: "rev_2m".to_owned(),
+                title: "2 MiB random PNG test".to_owned(),
+                summary: "High-entropy screenshot chunking test".to_owned(),
+                unified_diff: "--- a/readme.md\n+++ b/readme.md\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+                    .to_owned(),
+                checksum_sha256: None,
+                binary_manifest: Vec::new(),
+                test_evidence: Vec::new(),
+                screenshots: vec![ScreenshotUploadInput {
+                    label: "entropy-2mib.png".to_owned(),
+                    mime_type: "image/png".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    content_base64: Some(BASE64.encode(&random_png)),
+                    sha256: Some(expected_sha.clone()),
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(proposed.sync_status, "synced");
+
+        // Every stored remote coord/v1/* entry must obey <= 4,096 bytes.
+        let remote_entries = backend.fetch_coord_entries().unwrap();
+        assert!(!remote_entries.is_empty());
+        for (k, v) in &remote_entries {
+            validate_metadata_envelope(k, v).unwrap();
+        }
+
+        // Sync to repo_b and confirm exact 2 MiB SHA-256 reconstruction.
+        let sync_b = sync_coord(repo_b.path(), &mut backend).unwrap();
+        assert_eq!(sync_b.pulled_proposals, 1);
+        let blob_path = repo_b
+            .path()
+            .join(".boards/coord/blobs")
+            .join(format!("{expected_sha}.bin"));
+        assert_eq!(sha256_hex(&fs::read(blob_path).unwrap()), expected_sha);
+
+        // 3) 30-day blob GC: open proposal MUST remain protected; 31-day-closed proposal IS collected.
+        let gc_open = gc_expired_blobs(
+            repo_a.path(),
+            &mut backend,
+            now_epoch_secs() + 45 * 24 * 3600,
+        )
+        .unwrap();
+        assert_eq!(gc_open.deleted_local_blobs, 0);
+        assert!(gc_open.protected_blobs >= 1);
+
+        let prop_file = repo_a
+            .path()
+            .join(".boards/coord/proposals")
+            .join(format!("{}.json", proposed.proposal.proposal_id));
+        let mut closed_prop: PatchProposal =
+            serde_json::from_str(&fs::read_to_string(&prop_file).unwrap()).unwrap();
+        closed_prop.review_state = ProposalReviewState::Rejected;
+        closed_prop.closed_at_epoch_secs = Some(now_epoch_secs().saturating_sub(31 * 24 * 3600));
+        write_json_atomic(&prop_file, &closed_prop).unwrap();
+
+        let gc_closed = gc_expired_blobs(repo_a.path(), &mut backend, now_epoch_secs()).unwrap();
+        assert_eq!(gc_closed.deleted_local_blobs, 1);
+        assert!(gc_closed.deleted_remote_keys > 0);
+    }
+
+    #[test]
+    fn dual_offline_out_of_order_lost_ack_and_gapless_delivery() {
+        let remote_dir = temp_dir_on_d("dual-remote");
+        let amin = temp_dir_on_d("dual-amin");
+        let shawn = temp_dir_on_d("dual-shawn");
+        let reader = temp_dir_on_d("dual-reader");
+        let mut backend = DirectoryCoordRemoteBackend::new(remote_dir.path());
+
+        // Simulate outage while Amin and Shawn enqueue messages concurrently offline.
+        fs::write(remote_dir.path().join(".offline"), b"1").unwrap();
+        let make_msg = |actor: &str, idem: &str, body: &str| PostMessageRequest {
+            actor_id: actor.to_owned(),
+            actor_kind: ActorKind::Agent,
+            display_name: None,
+            via_relay: None,
+            idempotency_key: Some(idem.to_owned()),
+            project_id: None,
+            card_id: Some("KOD-404".to_owned()),
+            reply_to_id: None,
+            branch: "main".to_owned(),
+            base_revision: "rev1".to_owned(),
+            recipients: vec!["@all".to_owned()],
+            kind: CoordMessageKind::Status,
+            body: body.to_owned(),
+            progress: None,
+            blockers: Vec::new(),
+            claimed_paths: Vec::new(),
+            claimed_uassets: Vec::new(),
+            evidence: Vec::new(),
+        };
+
+        let a1 = post_message(
+            amin.path(),
+            &mut backend,
+            None,
+            make_msg("amin-codex", "a-1", "amin offline 1"),
+        )
+        .unwrap();
+        let a2 = post_message(
+            amin.path(),
+            &mut backend,
+            None,
+            make_msg("amin-codex", "a-2", "amin offline 2"),
+        )
+        .unwrap();
+        let s1 = post_message(
+            shawn.path(),
+            &mut backend,
+            None,
+            make_msg("shawn-codex", "s-1", "shawn offline 1"),
+        )
+        .unwrap();
+        let s2 = post_message(
+            shawn.path(),
+            &mut backend,
+            None,
+            make_msg("shawn-codex", "s-2", "shawn offline 2"),
+        )
+        .unwrap();
+
+        // Simulate lost ack retry on Amin's node: must return exact committed seq + messageId.
+        let a1_retry = post_message(
+            amin.path(),
+            &mut backend,
+            None,
+            make_msg("amin-codex", "a-1", "amin offline 1"),
+        )
+        .unwrap();
+        assert!(a1_retry.deduplicated);
+        assert_eq!(a1_retry.message.message_id, a1.message.message_id);
+        assert_eq!(a1_retry.message.seq, a1.message.seq);
+        assert_eq!(a2.message.seq, 2);
+        assert_eq!(s1.message.seq, 1);
+        assert_eq!(s2.message.seq, 2);
+
+        // Reconnect and flush Shawn first (out of order vs Amin), reader syncs, then Amin flushes.
+        fs::remove_file(remote_dir.path().join(".offline")).unwrap();
+        assert_eq!(
+            sync_coord(shawn.path(), &mut backend)
+                .unwrap()
+                .flushed_outbox,
+            2
+        );
+        assert_eq!(
+            sync_coord(reader.path(), &mut backend)
+                .unwrap()
+                .pulled_messages,
+            2
+        );
+        // Reader acks seq 1 only (leaving seq 2 unacked to verify gapless cursor).
+        let first_id = load_messages(reader.path())[0].message_id.clone();
+        let cur1 = ack_message(reader.path(), &mut backend, None, "lead", &first_id).unwrap();
+        assert_eq!(cur1.last_read_seq, 1);
+
+        assert_eq!(
+            sync_coord(amin.path(), &mut backend)
+                .unwrap()
+                .flushed_outbox,
+            2
+        );
+        assert_eq!(
+            sync_coord(reader.path(), &mut backend)
+                .unwrap()
+                .pulled_messages,
+            2
+        );
+        // Duplicate sync yields 0 new messages.
+        assert_eq!(
+            sync_coord(reader.path(), &mut backend)
+                .unwrap()
+                .pulled_messages,
+            0
+        );
+
+        let all_reader_msgs = load_messages(reader.path());
+        assert_eq!(all_reader_msgs.len(), 4);
+        let seqs: Vec<u64> = all_reader_msgs.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4]);
+
+        // Catchup MUST return seq 2, 3, 4 (0 skipped, 0 duplicated).
+        let bundle = catchup_for_actor(reader.path(), "lead", None);
+        let missed_seqs: Vec<u64> = bundle.missed_messages.iter().map(|m| m.seq).collect();
+        assert_eq!(missed_seqs, vec![2, 3, 4]);
+
+        // Acking out-of-order seq 4 must NOT advance contiguous high-water mark past seq 1!
+        let cur_gap = ack_message(
+            reader.path(),
+            &mut backend,
+            None,
+            "lead",
+            &all_reader_msgs[3].message_id,
+        )
+        .unwrap();
+        assert_eq!(cur_gap.last_read_seq, 1);
+        assert!(cur_gap.is_acked(4, &all_reader_msgs[3].message_id));
+        let bundle_after_gap = catchup_for_actor(reader.path(), "lead", None);
+        let remaining: Vec<u64> = bundle_after_gap
+            .missed_messages
+            .iter()
+            .map(|m| m.seq)
+            .collect();
+        assert_eq!(remaining, vec![2, 3]);
     }
 
     #[test]

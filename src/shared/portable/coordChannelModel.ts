@@ -50,6 +50,7 @@ export interface CoordWarning {
 export interface CoordMessage {
   messageId: string
   seq: number
+  originSeq?: number
   idempotencyKey: string
   projectId: string
   sender: CoordSender
@@ -73,7 +74,9 @@ export interface CoordReadCursor {
   projectId: string
   lastReadSeq: number
   lastReadMessageId: string | null
-  ackedMessageIds: string[]
+  ackedRanges: [number, number][]
+  recentAckedIds: string[]
+  ackedMessageIds?: string[]
   updatedAtUtc: string
 }
 
@@ -143,6 +146,8 @@ export interface CoordPatchProposal {
   reviewedBy: string | null
   reviewedAtUtc: string | null
   reviewNotes: string | null
+  closedAtUtc?: string | null
+  closedAtEpochSecs?: number | null
   warnings: CoordWarning[]
 }
 
@@ -214,6 +219,65 @@ export interface CoordAuditReport {
   brokenAtSeq: number | null
 }
 
+export interface CoordPortConflictDiagnostic {
+  code: string
+  listener: string
+  host: string
+  port: number
+  address: string
+  message: string
+  remediationHint: string
+}
+
+export interface CoordListenerHealth {
+  loopbackState: string
+  loopbackAddress: string
+  relayState: string
+  relayAddress: string | null
+  relayTlsPin: string | null
+  diagnostics: CoordPortConflictDiagnostic[]
+  checkedAtUtc: string
+}
+
+export interface CoordRelayCardAssignment {
+  cardId: string
+  actorId: string
+  assignedBy: string
+  assignedAtUtc: string
+}
+
+export interface CoordUnassignCutoffResult {
+  cardId: string
+  actorId: string
+  purgedInbound: number
+  purgedOutbound: number
+  releasedPresence: boolean
+  revokedFromTokens: number
+}
+
+export interface CoordBlobGcReport {
+  scannedProposals: number
+  protectedBlobs: number
+  deletedLocalBlobs: number
+  deletedRemoteKeys: number
+}
+
+export interface CoordPairingBundle {
+  pairingCode: string
+  relayUrl: string | null
+  spkiPin: string | null
+  actorId: string
+  allowedCards: string[]
+  expiresAtUtc: string
+}
+
+export interface CoordTlsRotateResult {
+  mode: string
+  spkiPin: string
+  graceSpkiPin: string | null
+  graceExpiresAtUtc: string | null
+}
+
 export interface CoordRuntimeInfo {
   pid: number
   host: string
@@ -224,6 +288,11 @@ export interface CoordRuntimeInfo {
   relayEnabled: boolean
   relayHost: string | null
   relayPort: number | null
+  relayTlsEnabled: boolean
+  relaySpkiPin: string | null
+  relayGraceSpkiPin: string | null
+  relayGraceExpiresAtUtc: string | null
+  listenerHealth: CoordListenerHealth
   startedAtUtc: string
 }
 
@@ -235,6 +304,7 @@ export interface CoordSnapshot {
   presence: CoordAgentPresence[]
   cursors: CoordReadCursor[]
   relayQueue: CoordRelayQueueItem[]
+  assignedRelayCards: CoordRelayCardAssignment[]
   warnings: CoordWarning[]
   outboxCount: number
   tokens: CoordAccessToken[]
@@ -271,11 +341,29 @@ export const EMPTY_COORD_SNAPSHOT: CoordSnapshot = {
   presence: [],
   cursors: [],
   relayQueue: [],
+  assignedRelayCards: [],
   warnings: [],
   outboxCount: 0,
   tokens: [],
   audit: { entries: [], chainValid: true, verifiedCount: 0, brokenAtSeq: null },
   serverRuntime: null
+}
+
+export function isPresenceExpired(presence: CoordAgentPresence, nowIso?: string): boolean {
+  const cutoff = nowIso ?? new Date().toISOString()
+  return presence.leaseExpiresAtUtc < cutoff
+}
+
+export function isMessageAcked(cursor: CoordReadCursor | undefined, seq: number, messageId: string): boolean {
+  if (!cursor) return false
+  if (seq > 0 && Array.isArray(cursor.ackedRanges)) {
+    for (const range of cursor.ackedRanges) {
+      if (Array.isArray(range) && range.length === 2 && seq >= range[0] && seq <= range[1]) return true
+    }
+  }
+  if (Array.isArray(cursor.recentAckedIds) && cursor.recentAckedIds.includes(messageId)) return true
+  if (Array.isArray(cursor.ackedMessageIds) && cursor.ackedMessageIds.includes(messageId)) return true
+  return seq > 0 && seq <= cursor.lastReadSeq
 }
 
 export interface CoordInboxFilter {
@@ -315,6 +403,7 @@ export interface CardCoordSummary {
   proposalCount: number
   pendingProposals: number
   activeWorkers: CoordAgentPresence[]
+  expiredWorkers: CoordAgentPresence[]
   warnings: CoordWarning[]
   hasClaimOverlap: boolean
   hasStaleBase: boolean
@@ -332,7 +421,9 @@ export function summarizeCardCoord(snapshot: CoordSnapshot, cardId: string, nowI
   const cutoff = nowIso ?? new Date().toISOString()
   const messages = snapshot.messages.filter((m) => m.cardId === cardId)
   const proposals = snapshot.proposals.filter((p) => p.cardId === cardId)
-  const activeWorkers = snapshot.presence.filter((p) => p.cardId === cardId && p.leaseExpiresAtUtc >= cutoff)
+  const cardPresence = snapshot.presence.filter((p) => p.cardId === cardId)
+  const activeWorkers = cardPresence.filter((p) => !isPresenceExpired(p, cutoff))
+  const expiredWorkers = cardPresence.filter((p) => isPresenceExpired(p, cutoff))
   const warnings: CoordWarning[] = []
   for (const m of messages) warnings.push(...m.warnings)
   for (const p of proposals) warnings.push(...p.warnings)
@@ -352,6 +443,7 @@ export function summarizeCardCoord(snapshot: CoordSnapshot, cardId: string, nowI
     proposalCount: proposals.length,
     pendingProposals: proposals.filter((p) => p.reviewState === 'pending').length,
     activeWorkers,
+    expiredWorkers,
     warnings: deduped,
     hasClaimOverlap: hasClaimOverlapWarning(deduped),
     hasStaleBase: hasStaleBaseWarning(deduped)
@@ -365,8 +457,7 @@ export function formatShortSha256(hash: string): string {
 
 export function countUnreadMessages(snapshot: CoordSnapshot, actorId: string): number {
   const cursor = snapshot.cursors.find((c) => c.actorId.toLowerCase() === actorId.toLowerCase())
-  const lastRead = cursor?.lastReadSeq ?? 0
-  return snapshot.messages.filter((m) => m.seq > lastRead).length
+  return snapshot.messages.filter((m) => !isMessageAcked(cursor, m.seq, m.messageId)).length
 }
 
 export function countPendingRelayItems(snapshot: CoordSnapshot): number {

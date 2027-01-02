@@ -1,6 +1,6 @@
 # RFC: ProjectKodiak Multi-Agent & Human Coordination Channel
 
-- **Status:** Proposed (Pre-Rollout Phase Gate — Design Only, No Runtime Changes)
+- **Status:** Hardened Pre-Rollout Review Build (Shawn's 4 Decisions + 3 Tightening Fixes Applied)
 - **Target Baseline:** Lore Client NSH `v0.4.0` (`main` at `3790937`)
 - **Branch:** `feat/kodiak-coord-channel`
 - **Reviewers:** Shawn (Integration Lead), Amin (Repository Maintainer)
@@ -19,8 +19,8 @@ ProjectKodiak coordinates three humans and three local Codex agents operating ac
 | `amin-codex`   | Agent (CLI / HTTP)                | Amin workstation (`127.0.0.1`)                  | None (uses scoped loopback token) | Local daemon -> `loreserver`           |
 | `shawn`        | Human (NSH UI, Integration Lead)  | Shawn workstation (online, optional Relay Host) | Authenticated                     | Direct `loreserver` + LAN Relay Host   |
 | `shawn-codex`  | Agent (CLI / HTTP)                | Shawn workstation (`127.0.0.1`)                 | None (uses scoped loopback token) | Local daemon -> `loreserver`           |
-| `hannah`       | Human (NSH UI, Relay Client Mode) | Hannah workstation (LAN-only)                   | **None**                          | LAN HTTP + Bearer -> Shawn Relay Gate  |
-| `hannah-codex` | Agent (CLI / HTTP)                | Hannah workstation (`127.0.0.1`, LAN-only)      | **None**                          | Local relay client -> Shawn Relay Gate |
+| `hannah`       | Human (NSH UI, Relay Client Mode) | Hannah workstation (LAN-only)                   | **None**                          | Pinned TLS LAN + Bearer -> Shawn Relay |
+| `hannah-codex` | Agent (CLI / HTTP)                | Hannah workstation (`127.0.0.1`, LAN-only)      | **None**                          | Pinned TLS LAN + Bearer -> Shawn Relay |
 
 This RFC specifies a coordination channel that runs directly over our existing `v0.4.0` `loreserver` metadata store, `.boards/` local atomic cache, `axum` loopback/LAN HTTP endpoints, and NSH Task Board UI. It requires **no custom VPS server binary**, **no SMB/folder shares**, **no `loreserver` login for Hannah**, and introduces **zero schema breakage** for installed `v0.4.0` clients.
 
@@ -57,14 +57,16 @@ Stock `v0.4.0` clients ignore every metadata key outside their own prefixes:
 
 Therefore, storing all coordination records strictly under `coord/v1/` is **100% invisible** to unmodified `v0.4.0` clients. Because `task_board.rs` enforces a `4,096`-byte ceiling (`MAX_METADATA_CARD_JSON_BYTES`) per string metadata value, every `coord/v1/*` entry is bounded to `<= 4,096` UTF-8 bytes:
 
-| Metadata Key Pattern                        | Max Value Size | Purpose                                                                                                |
-| ------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------ |
-| `coord/v1/msg/<ulid>`                       | `4,096` B      | Compact `CoordMessage` envelope (time-ordered by ULID)                                                 |
-| `coord/v1/presence/<actorId>`               | `1,024` B      | Active `AgentPresence` worker lease (15-minute sliding TTL)                                            |
-| `coord/v1/cursor/<actorId>`                 | `2,048` B      | Monotonic `ReadCursor` + bounded rolling window of last 128 `ackedMessageIds`                          |
-| `coord/v1/proposal/<proposalId>`            | `4,096` B      | `PatchProposal` manifest referencing content-addressed SHA-256 blobs                                   |
-| `coord/v1/blob/<sha256>/<chunk_0000..NNNN>` | `3,584` B      | `zstd`-compressed, base64-encoded immutable blob chunk (max 512 chunks / ~1.3 MiB compressed per blob) |
-| `coord/v1/audit/<ulid>`                     | `2,048` B      | Replicated public audit checkpoint (never contains raw tokens or secrets)                              |
+| Metadata Key Pattern                        | Max Value Size | Purpose                                                                                                             |
+| ------------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `coord/v1/msg/<ulid>`                       | `4,096` B      | Compact `CoordMessage` envelope (time-ordered by ULID; includes `originSeq` for deterministic ingest ordering)      |
+| `coord/v1/presence/<actorId>`               | `1,024` B      | Active `AgentPresence` worker lease (`900 s` renewable TTL; expired badge shown when stale)                         |
+| `coord/v1/cursor/<actorId>`                 | `2,048` B      | Compacted `ReadCursor` (`ackedRanges: [startSeq, endSeq][]` + capped `recentAckedIds <= 12`, enforced `<= 2,048` B) |
+| `coord/v1/proposal/<proposalId>`            | `4,096` B      | `PatchProposal` manifest referencing content-addressed SHA-256 blobs + `closedAtUtc` for 30-day retention           |
+| `coord/v1/blob/<sha256>/<chunk_0000..NNNN>` | `3,584` B      | `zstd`-compressed, base64-encoded immutable blob chunk (max `1,024` chunks -> full `2 MiB` uncompressible PNG/WebP) |
+| `coord/v1/audit/<ulid>`                     | `2,048` B      | Replicated public audit checkpoint (never contains raw tokens or secrets)                                           |
+
+> **Hard Envelope Enforcement (`validate_metadata_envelope`):** Every write to `coord/v1/*` asserts `serialized.len() <= 2_048` for cursors and `serialized.len() <= 4_096` for all other envelopes before calling `metadata_set`. Non-conforming writes fail loudly rather than corrupting remote metadata.
 
 ### 1.3 Local Disk Layout & Credential Separation
 
@@ -190,6 +192,8 @@ pub struct CoordEvidence {
 pub struct CoordMessage {
     pub message_id: String,
     pub seq: u64,
+    #[serde(default)]
+    pub origin_seq: u64,
     pub idempotency_key: String,
     pub project_id: String,
     pub sender: CoordSender,
@@ -247,6 +251,7 @@ export interface CoordEvidence {
 export interface CoordMessage {
   messageId: string
   seq: number
+  originSeq?: number
   idempotencyKey: string
   projectId: string
   sender: CoordSender
@@ -320,9 +325,11 @@ export interface CoordMessage {
 pub struct ReadCursor {
     pub actor_id: String,
     pub project_id: String,
-    pub last_read_seq: u64,
+    pub last_read_seq: u64, // Strictly contiguous high-water mark from seq 1 (never skips gaps)
     pub last_read_message_id: Option<String>,
-    pub acked_message_ids: Vec<String>, // Rolling FIFO cap of 128 IDs
+    pub acked_ranges: Vec<[u64; 2]>, // Merged contiguous [start, end] ranges (capped at 48)
+    #[serde(alias = "ackedMessageIds")]
+    pub recent_acked_ids: Vec<String>, // Rolling FIFO cap of 12 IDs (stays <= 2,048 B)
     pub updated_at_utc: String,
 }
 
@@ -352,7 +359,8 @@ export interface ReadCursor {
   projectId: string
   lastReadSeq: number
   lastReadMessageId: string | null
-  ackedMessageIds: string[]
+  ackedRanges: [number, number][]
+  recentAckedIds: string[]
   updatedAtUtc: string
 }
 
@@ -847,16 +855,13 @@ Inside the drawer (or wide `Panels.tsx` modal for large diffs), the inspector sh
 - **Inline screenshot preview:** Displays PNG/WebP blobs fetched from `.boards/coord/blobs/<sha256>.bin` via NSH `Image`.
 - **Review buttons:** `Approve for Handoff`, `Request Changes`, `Reject` (records reviewer notes, updates `reviewState`, posts `review_decision` message, appends `AuditEntry`).
 
-Clicking **Stage Patch to Workspace** (human UI action only — never exposed as an auto-action to agents) runs this guarded state machine:
+Clicking **Stage Patch to Workspace** (human UI/loopback action only — strictly rejected on LAN listener and never exposed as an auto-action to agents) runs this transactional, all-or-nothing state machine:
 
-1. **Serialize:** Acquire per-workspace `native::writer(root)` mutex.
-2. **Verify integrity & state:** Confirm `checksumSha256` matches hydrated `unifiedDiff` + `binaryManifest` and `reviewState !== 'rejected'`.
-3. **Preflight status & branch:** Call `lore_repository_status_paths` and `lore_conflict_session` on all paths referenced in the diff. Hard-abort on active merge conflict (`conflict_active`), branch mismatch (`workspace.branch !== proposal.branch`), or path traversal/symlink (`repository_contained_write_path` + `ensure_not_symlink`).
-4. **Protect dirty local files:** If any target file has unsaved/uncommitted local edits in `changes`, **block by default** and prompt the human reviewer with two explicit choices:
-   - **Cancel** (zero disk writes).
-   - **Back Up Dirty Files & Stage** (copies originals to `.boards/coord/backups/<utc_ts>_<proposalId>/<relative_path>` with a `manifest.json` restore map before patching).
-5. **Apply in memory & validate:** Apply unified diff hunks in memory against current file bytes (aborting with zero disk writes if hunk context lines drift). Run `merge_hunk_engine::validate_merged_file` on every modified `.h`, `.cpp`, `.inl`, `.cs`, and `.json` file, blocking on UHT `#include "*.generated.h"` ordering, macro/brace imbalance, or malformed JSON.
-6. **Atomic write & stage only:** Write validated files via `write_resolved_file_atomically`, invoke `lore_stage` on those paths only, append `AuditEntry` (`proposal.staged_to_workspace`), and trigger `desk.refresh()`. **Never calls `lore_commit`, `lore_branch_merge`, or `lore_push`.**
+1. **Strict approval + cryptographic hash & base gate:** Hard-require `proposal.reviewState == "approved_for_handoff"` (`409 proposal_not_approved` for `pending`, `changes_requested`, or `rejected`). Recompute `SHA256(baseRevision + "\n" + unifiedDiff + "\n" + canonicalJson(binaryManifest))` and verify exact match with stored `proposal.checksumSha256`, caller-supplied `(expectedChecksumSha256, expectedBaseRevision)`, and live branch `HEAD` (`409 patch_hash_or_base_mismatch` on any drift).
+2. **Preflight status, symlink & editor-lock guard:** Reject symlinks/traversal, check explicit dirty markers, and detect active editor swap/lock files (`.swp`, `.swo`, `~`, `___jb_tmp___`, `___jb_old___`, `.lock`, `.lck`, `~$`). If any target file is dirty or locked, preserve it untouched, write backups/tx manifest into `.boards/coord/backups/<tx-id>/`, export `.boards/coord/staged-patches/<proposalId>.patch`, and return `dirtyPreserved: true`.
+3. **In-memory patch application & UHT/JSON validation:** Apply unified diff hunks in memory and validate every `.h`, `.cpp`, `.inl`, `.cs`, and `.json` file via `merge_hunk_engine::validate_merged_file` before writing a single workspace byte.
+4. **TOCTOU re-check immediately before write:** Re-read file size, mtime, and SHA-256 fingerprint for every target path right before committing the first byte; abort with `409 toctou_workspace_modified` if any file moved during preflight.
+5. **All-or-nothing transactional commit & automatic rollback:** Snapshot pre-operation file bytes (or absence for newly added files) into `.boards/coord/backups/<tx-id>/`. Write target files atomically; if **any** write fails mid-batch, automatically restore every previously modified file in reverse order and remove every newly created file (`409 stage_transaction_rolled_back`), leaving zero partial edits. Stamp `closedAtUtc`/`closedAtEpochSecs` upon clean completion to start the 30-day blob retention clock. **Never auto-commits, auto-merges, or auto-pushes.**
 
 ---
 
@@ -1098,14 +1103,14 @@ flowchart LR
     AC["amin (NSH UI) + amin-codex (127.0.0.1:41338)"]
   end
 
-  HD -- "LAN HTTP + Bearer lck_lan_..." --> RL
+  HD -- "Pinned TLS 1.2/1.3 (SPKI SHA-256) + Bearer lck_lan_..." --> RL
   MB -- "Authenticated Lore Transport" --> LS
   LS -- "Authenticated Lore Transport" --> AC
 ```
 
 ```text
 Trust Boundaries:
-  [Hannah LAN-Only] --(1 narrow HTTP port, scoped token, zero SMB, zero loreserver auth)-->
+  [Hannah LAN-Only] --(1 narrow pinned-TLS port 41339, scoped token, zero SMB, zero loreserver auth)-->
   [Shawn Perimeter + Human Approval Gate] --(relayedBy:"shawn" audit stamp)-->
   [loreserver metadata coord/v1/*] <--> [Amin Workstation]
 ```
@@ -1144,7 +1149,7 @@ Every LAN request passes these checks in order before touching disk or quarantin
   2. Appends a hash-chained `AuditEntry` (`action: "relay.approved"`, `relayedBy: Some("shawn")`).
   3. Publishes the message/proposal/blob chunks to `loreserver` (`coord/v1/*`).
      If Shawn rejects the item, it is marked `rejected`, never relayed, and logged as `relay.rejected`.
-- **Outbound Gate:** Hannah's `GET /v1/relay/inbox`, `thread`, and `events` return **only** `ProjectKodiak` records matching Hannah's `allowedCards` (or threads explicitly approved by Shawn in the outbound relay policy). Unrelated repository metadata, other task cards, credentials, and team-private discussions never cross the LAN listener.
+- **Outbound Gate:** Ordinary thread replies auto-mirror to `hannah` / `hannah-codex` ONLY on cards explicitly assigned to her (patch proposals and attachments stay behind Shawn's manual approval gate). Unassigning a card purges queued inbound/outbound items, drops open SSE streams in `< 100 ms` (`event: card_unassigned`), returns `403 card_not_assigned` on subsequent calls, and audit-logs `relay.card_unassigned_cutoff`. Unrelated metadata, unassigned cards, credentials, and team-private discussions never cross the LAN listener.
 
 ---
 
@@ -1197,9 +1202,9 @@ Additional automated security checks before merge:
 
 ---
 
-## 7. Open Sign-Off Items for Shawn
+## 7. Confirmed Pre-Rollout Decisions (Shawn Sign-Off Locked In)
 
-1. Confirm default LAN Relay port (`41339`) and loopback port (`41338`) do not collide with local Unreal Editor / test services on Shawn's and Hannah's machines.
-2. Decide whether Shawn's outbound Relay Gate should default to **per-message approval** or **allow-listed card thread auto-mirroring** once Hannah is assigned to a card (e.g. `KOD-148`).
-3. Confirm whether LAN HTTP runs over plain trusted-LAN HTTP (paired with bearer token + CIDR lock) or local self-signed TLS certificate pinning.
-4. Confirm default `AgentPresence` lease TTL (`900 s`) and remote blob chunk retention policy (proposed: keep `coord/v1/blob/*` for 30 days after proposal close, pruned strictly with explicit non-empty key lists).
+1. **Configurable Ports + Startup Availability Probe (Confirmed):** Loopback (`127.0.0.1:41338`) and LAN Relay (`<LAN-IP>:41339`) remain configurable via `coord-preferences.json`, env vars (`LORE_COORD_PORT`, `LORE_COORD_RELAY_ADDR`, `LORE_COORD_RELAY_PORT`), and CLI flags. Pre-bind port probing emits structured `PORT_IN_USE` diagnostics with remediation hints without crashing the Lore GUI, exposed via `GET /v1/coord/status`, CLI `status`, and UI banner.
+2. **Assignment-Scoped Auto-Mirroring + Immediate Unassign Cutoff (Confirmed):** Ordinary outbound thread replies auto-mirror to `hannah` / `hannah-codex` ONLY on cards explicitly assigned to her by Shawn. Patch proposals, binary/screenshot attachments, and inbound relay items ALWAYS stay behind Shawn's manual Approval Gate. Unassigning a card purges queued inbound/outbound relay items, cuts off open SSE streams in `< 100 ms` (`event: card_unassigned`), rejects subsequent reads/writes with `403 card_not_assigned`, and appends `relay.card_unassigned_cutoff` to the hash-chained audit trail.
+3. **Pinned TLS on LAN Relay (`41339`) + Pairing & Pin Rotation + Loopback-Only Management (Confirmed):** LAN Relay (`41339`) serves strictly over self-signed ECDSA P-256 TLS (`rustls` + `rcgen` + `x509-parser`). Shawn issues short-lived one-time pairing bundles on loopback (`127.0.0.1:41338`); Hannah pairs via `POST /v1/relay/pair` and pins the SPKI SHA-256 fingerprint (`sha256/<base64>`) on every `node:tls` connection BEFORE writing any HTTP bytes or `Authorization: Bearer` header. Pin rotation supports `grace` (overlapping old+new pin window) and `immediate` cutover. **All management routes** (`/v1/coord/tokens*`, `/v1/coord/relay/queue`, `/v1/coord/relay/*/approve|reject`, `/v1/coord/relay/rotate-tls`, `/v1/coord/relay/pairing-bundle`, `/v1/coord/relay/assignments*`, `/v1/coord/proposals/*/review|stage`, `/v1/coord/blobs/gc`) are blocked on the LAN listener with `403 management_loopback_only`.
+4. **Lease & Blob Retention Rules (Confirmed):** `AgentPresence` work-claim leases use a `900 s` (15-minute) renewable TTL (`renew-claim`) and display a `LEASE EXPIRED` badge when stale. Local and remote (`coord/v1/blob/*`) blobs expire `30 days` **after proposal close** (`approved_for_handoff` completed/staged or `rejected`); garbage collection (`gc-blobs`) **never** deletes any blob referenced by an open (`pending` or `changes_requested`) proposal and always passes explicit non-empty `coord/v1/*` key lists.

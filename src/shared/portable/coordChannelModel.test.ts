@@ -6,6 +6,8 @@ import {
   EMPTY_COORD_SNAPSHOT,
   filterCoordMessages,
   formatShortSha256,
+  isMessageAcked,
+  isPresenceExpired,
   summarizeCardCoord,
   type CoordMessage,
   type CoordSnapshot
@@ -128,8 +130,17 @@ describe('coordChannelModel', () => {
           projectId: 'ProjectKodiak',
           lastReadSeq: 2,
           lastReadMessageId: null,
-          ackedMessageIds: [],
+          ackedRanges: [[1, 2]],
+          recentAckedIds: [],
           updatedAtUtc: '2027-01-02T00:00:00Z'
+        }
+      ],
+      assignedRelayCards: [
+        {
+          cardId: 'KOD-148',
+          actorId: 'hannah-codex',
+          assignedBy: 'shawn',
+          assignedAtUtc: '2027-01-02T01:00:00Z'
         }
       ],
       relayQueue: [
@@ -157,5 +168,54 @@ describe('coordChannelModel', () => {
     expect(countUnreadMessages(snapshot, 'amin')).toBe(1)
     expect(countPendingRelayItems(snapshot)).toBe(1)
     expect(formatShortSha256('abcdef1234567890')).toBe('abcdef123456')
+    expect(snapshot.assignedRelayCards.length).toBe(1)
+  })
+
+  test('detects expired claim leases and handles compacted ackedRanges cursors without skipping gaps', () => {
+    const expiredWorker = {
+      actorId: 'amin-codex',
+      actorKind: 'agent' as const,
+      cardId: 'KOD-150',
+      branch: 'main',
+      baseRevision: 'rev1',
+      claimedPaths: ['Source/ProjectKodiak/AI/Bear.cpp'],
+      progressPercent: 40,
+      statusSummary: 'Stalled',
+      updatedAtUtc: '2027-01-02T00:00:00Z',
+      leaseExpiresAtUtc: '2027-01-02T00:15:00Z'
+    }
+    expect(isPresenceExpired(expiredWorker, '2027-01-02T00:16:00Z')).toBe(true)
+    expect(isPresenceExpired(expiredWorker, '2027-01-02T00:10:00Z')).toBe(false)
+
+    const snapshot: CoordSnapshot = {
+      ...EMPTY_COORD_SNAPSHOT,
+      messages: [
+        sampleMessage({ seq: 1, messageId: 'msg_1', cardId: 'KOD-150' }),
+        sampleMessage({ seq: 2, messageId: 'msg_2', cardId: 'KOD-150' }),
+        sampleMessage({ seq: 3, messageId: 'msg_3', cardId: 'KOD-150' })
+      ],
+      presence: [expiredWorker],
+      cursors: [
+        {
+          actorId: 'shawn',
+          projectId: 'ProjectKodiak',
+          lastReadSeq: 1,
+          lastReadMessageId: 'msg_3',
+          ackedRanges: [
+            [1, 1],
+            [3, 3]
+          ],
+          recentAckedIds: ['msg_3'],
+          updatedAtUtc: '2027-01-02T01:00:00Z'
+        }
+      ]
+    }
+    const summary = summarizeCardCoord(snapshot, 'KOD-150', '2027-01-02T00:16:00Z')
+    expect(summary.activeWorkers.length).toBe(0)
+    expect(summary.expiredWorkers.length).toBe(1)
+    expect(isMessageAcked(snapshot.cursors[0], 1, 'msg_1')).toBe(true)
+    expect(isMessageAcked(snapshot.cursors[0], 2, 'msg_2')).toBe(false)
+    expect(isMessageAcked(snapshot.cursors[0], 3, 'msg_3')).toBe(true)
+    expect(countUnreadMessages(snapshot, 'shawn')).toBe(1)
   })
 })

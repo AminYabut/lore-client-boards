@@ -375,18 +375,155 @@ impl LoreReader {
         encode(result).await
     }
 
-    /// Safely stage an approved patch proposal to the workspace with backups and dirty-file protection.
+    /// Safely stage an approved patch proposal to the workspace with hash/base check, backups, and rollback.
     pub async fn coord_stage_proposal(
         root: String,
         actor_id: String,
         proposal_id: String,
+        expected_checksum_sha256: Option<String>,
+        expected_base_revision: Option<String>,
     ) -> Result<String, String> {
         let result = blocking(move || {
-            lore_core::coord_channel::stage_patch_proposal(
+            lore_core::coord_channel::stage_patch_proposal_with_options(
                 std::path::Path::new(&root),
-                &actor_id,
                 None,
                 &proposal_id,
+                lore_core::coord_channel::StageProposalRequest {
+                    actor_id,
+                    expected_checksum_sha256,
+                    expected_base_revision,
+                    fail_after_write_index: None,
+                },
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Assign a card to a LAN relay actor so outbound thread replies auto-mirror on that card.
+    pub async fn coord_assign_card(
+        root: String,
+        card_id: String,
+        actor_id: String,
+        assigned_by: String,
+    ) -> Result<String, String> {
+        let result = blocking(move || {
+            let repo = std::path::PathBuf::from(&root);
+            let config_dir = lore_core::coord_channel::resolve_config_dir(None)?;
+            lore_core::coord_channel::assign_relay_card(
+                &repo,
+                &config_dir,
+                &card_id,
+                &actor_id,
+                &assigned_by,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Unassign a card from a LAN relay actor, purge queued items, cut off SSE streams, and audit-log.
+    pub async fn coord_unassign_card(
+        root: String,
+        card_id: String,
+        actor_id: String,
+        unassigned_by: String,
+    ) -> Result<String, String> {
+        let result = blocking(move || {
+            let repo = std::path::PathBuf::from(&root);
+            let config_dir = lore_core::coord_channel::resolve_config_dir(None)?;
+            let res = lore_core::coord_channel::unassign_relay_card(
+                &repo,
+                &config_dir,
+                &card_id,
+                &actor_id,
+                &unassigned_by,
+            )?;
+            lore_core::coord_server::notify_embedded_card_unassigned(&repo, &actor_id, &card_id);
+            Ok::<_, reader::LoreCommandError>(res)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Renew an actor's work-claim lease (defaults to 900 seconds).
+    pub async fn coord_renew_claim(
+        root: String,
+        actor_id: String,
+        card_id: Option<String>,
+        ttl_seconds: Option<u64>,
+    ) -> Result<String, String> {
+        let result = blocking(move || {
+            let repo = std::path::PathBuf::from(&root);
+            let mut backend = lore_core::coord_channel::default_remote_backend(&repo);
+            lore_core::coord_channel::renew_claim(
+                &repo,
+                backend.as_mut(),
+                None,
+                &actor_id,
+                card_id.as_deref(),
+                ttl_seconds,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Run 30-day closed-proposal blob garbage collection while protecting open proposals.
+    pub async fn coord_gc_blobs(root: String) -> Result<String, String> {
+        let result = blocking(move || {
+            let repo = std::path::PathBuf::from(&root);
+            let mut backend = lore_core::coord_channel::default_remote_backend(&repo);
+            lore_core::coord_channel::gc_expired_blobs(
+                &repo,
+                backend.as_mut(),
+                lore_core::coord_channel::now_epoch_secs(),
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Create a short-lived one-time TLS pairing bundle through the local loopback admin endpoint.
+    pub async fn coord_create_pairing_bundle(
+        _root: String,
+        payload_json: String,
+    ) -> Result<String, String> {
+        let result = blocking(move || {
+            let payload: serde_json::Value = serde_json::from_str(&payload_json).map_err(|e| {
+                reader::LoreCommandError::new("validation_failed", format!("Invalid JSON: {e}"))
+            })?;
+            let config_dir = lore_core::coord_channel::resolve_config_dir(None)?;
+            lore_core::coord_server::loopback_admin_post(
+                &config_dir,
+                "/v1/coord/relay/pairing-bundle",
+                &payload,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Rotate the LAN Relay TLS certificate and SPKI pin through the local loopback admin endpoint.
+    pub async fn coord_rotate_tls_pin(
+        _root: String,
+        payload_json: String,
+    ) -> Result<String, String> {
+        let result = blocking(move || {
+            let payload: serde_json::Value = serde_json::from_str(&payload_json).map_err(|e| {
+                reader::LoreCommandError::new("validation_failed", format!("Invalid JSON: {e}"))
+            })?;
+            let config_dir = lore_core::coord_channel::resolve_config_dir(None)?;
+            lore_core::coord_server::loopback_admin_post(
+                &config_dir,
+                "/v1/coord/relay/rotate-tls",
+                &payload,
             )
         })
         .await

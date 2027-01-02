@@ -956,6 +956,7 @@ export function BoardView(p: { ui: UI }) {
                                 <If
                                   when={
                                     cardCoord().activeWorkers.length > 0 ||
+                                    cardCoord().expiredWorkers.length > 0 ||
                                     cardCoord().hasClaimOverlap ||
                                     cardCoord().hasStaleBase
                                   }
@@ -977,6 +978,40 @@ export function BoardView(p: { ui: UI }) {
                                             ? `${worker().actorId} (${worker().viaRelayBy})`
                                             : worker().actorId}
                                         </Text>
+                                      )}
+                                    </Each>
+                                    <Each of={cardCoord().expiredWorkers} key={(w) => `exp:${w.actorId}`}>
+                                      {(worker) => (
+                                        <View class="gap-1 flex-row items-center">
+                                          <Text
+                                            style={{
+                                              fontSize: 9,
+                                              fontWeight: '600',
+                                              color: token('alert'),
+                                              backgroundColor: token('orange'),
+                                              paddingHorizontal: 5,
+                                              paddingVertical: 1,
+                                              borderRadius: 3
+                                            }}
+                                          >
+                                            {`${worker().actorId} · ${t('coordLeaseExpiredBadge')}`}
+                                          </Text>
+                                          <Action
+                                            id={`board-renew-${card().id}-${worker().actorId}`}
+                                            compact
+                                            label={t('coordRenewLease')}
+                                            onPress={() => {
+                                              const repoRoot = root()
+                                              if (!repoRoot) return
+                                              void gateway
+                                                .coordRenewClaim(repoRoot, worker().actorId, card().id, 900)
+                                                .then(() => refreshBoard(false))
+                                                .catch((err) =>
+                                                  error.set(err instanceof Error ? err.message : t('coordActionFailed'))
+                                                )
+                                            }}
+                                          />
+                                        </View>
                                       )}
                                     </Each>
                                     <If when={cardCoord().hasClaimOverlap}>

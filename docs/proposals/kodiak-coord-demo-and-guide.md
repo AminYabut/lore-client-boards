@@ -1,15 +1,26 @@
 # ProjectKodiak Coordination Channel — Setup Guide, Demo Output & Rollback Playbook
 
-- **Branch:** `feat/kodiak-coord-channel` (built on `v0.4.0` baseline `3790937` / RFC `2b13a0a`)
+- **Branch:** `feat/kodiak-coord-channel` (hardened pre-rollout review build atop `v0.4.0` `3790937` / RFC `2b13a0a`)
 - **Compatibility:** Safe to deploy alongside unmodified `v0.4.0` clients (`.boards/cards/*.json` and `boards.card.*` keys are untouched; coordination uses `coord/v1/` and `.boards/coord/`)
 - **CLI Entry:** `bun run coord -- <command> ...` or `bun scripts/lore-coord.mjs <command> ...`
 - **Daemon Binary:** `crates/lore-core/target/debug/lore-coord-daemon.exe`
+- **Default Ports:** Loopback `127.0.0.1:41338` (`LORE_COORD_PORT`), LAN TLS Relay `<LAN-IP>:41339` (`LORE_COORD_RELAY_ADDR`, `LORE_COORD_RELAY_PORT`)
 
 ---
 
 ## 1. Setup Guide
 
-### 1.1 Amin (Online Workstation + Local `amin-codex`)
+### 1.1 Port Availability Probe & Overrides
+
+Both loopback (`41338`) and LAN Relay (`41339`) are configurable via `%APPDATA%\com.aminyabut.loreclientboards\coord-preferences.json`, environment variables (`LORE_COORD_PORT`, `LORE_COORD_RELAY_ADDR`, `LORE_COORD_RELAY_PORT`), or CLI flags (`--port`, `--relay-addr`, `--relay-port`).
+
+On startup, the server runs a pre-bind TCP availability probe. If a port is busy, the Lore GUI does **not** crash; instead, it records a structured `PORT_IN_USE` diagnostic with the conflicting address and remediation hint (`netstat -ano | findstr :<port>`), surfaced in the Coord UI alert banner and in:
+
+```powershell
+bun scripts/lore-coord.mjs status --agent shawn
+```
+
+### 1.2 Amin (Online Workstation + Local `amin-codex`)
 
 1. Start Lore Client NSH UI on `feat/kodiak-coord-channel`, or launch the standalone loopback daemon:
 
@@ -27,13 +38,14 @@
 2. Point `amin-codex` at the local CLI:
 
    ```powershell
-   bun scripts/lore-coord.mjs inbox --repo D:\Dev\ProjectKodiak --agent amin-codex --unread
-   bun scripts/lore-coord.mjs sync  --repo D:\Dev\ProjectKodiak --agent amin-codex
+   bun scripts/lore-coord.mjs status --repo D:\Dev\ProjectKodiak --agent amin-codex
+   bun scripts/lore-coord.mjs inbox  --repo D:\Dev\ProjectKodiak --agent amin-codex --unread
+   bun scripts/lore-coord.mjs sync   --repo D:\Dev\ProjectKodiak --agent amin-codex
    ```
 
-### 1.2 Shawn (Integration Lead + Opt-In LAN Relay Host + `shawn-codex`)
+### 1.3 Shawn (Integration Lead + Pinned-TLS LAN Relay Host + `shawn-codex`)
 
-1. Enable the **LAN Relay Listener** either in the NSH **Coord -> Relay Gate** tab or via the daemon:
+1. Enable the **Pinned-TLS LAN Relay Listener** in the NSH **Coord -> Relay Gate** tab or via the daemon:
 
    ```powershell
    .\crates\lore-core\target\debug\lore-coord-daemon.exe `
@@ -45,6 +57,8 @@
      --relay-port 41339
    ```
 
+   The relay automatically generates a self-signed ECDSA P-256 certificate with SANs for `127.0.0.1`, `localhost`, and `--relay-addr` (stored outside the repo at `%APPDATA%\com.aminyabut.loreclientboards\relay-tls.json`) and computes its SPKI SHA-256 fingerprint pin (`sha256/<base64>`). **All management endpoints** (tokens, pairing bundles, TLS pin rotation, relay approvals, card assignments, patch review/staging, blob GC) are mounted **only** on `127.0.0.1:41338` and return `403 management_loopback_only` if called on `41339`.
+
 2. Allow **only** Hannah's LAN IP to reach port `41339` in Windows Defender Firewall (never expose `41339` to the internet and never enable SMB/file sharing):
 
    ```powershell
@@ -54,97 +68,117 @@
      -RemoteAddress 192.168.1.44 -Action Allow -Profile Private
    ```
 
-3. Mint a scoped, revocable bearer token restricted to Hannah's assigned card(s):
+3. Generate a short-lived, one-time **TLS Pairing Bundle** for Hannah (loopback-only):
 
    ```powershell
-   bun scripts/lore-coord.mjs token-mint `
+   bun scripts/lore-coord.mjs pair-init `
      --agent shawn `
      --for hannah-codex `
-     --transport lan_relay `
-     --cards KOD-148
+     --cards KOD-148 `
+     --ttl 300
    ```
 
-   Share the printed `rawToken` (`lck_lan_...`) with Hannah out-of-band. Only its SHA-256 hash is saved in `%APPDATA%\com.aminyabut.loreclientboards\coord-tokens.json`.
+   Share `{ relayUrl, spkiPin, pairingCode }` with Hannah out-of-band. Replaying a used `pairingCode` returns `401`.
 
-4. Review and approve inbound/outbound traffic in the **Relay Gate** tab or via CLI:
+4. Manage **Assignment-Scoped Auto-Mirroring** and **Immediate Unassign Cutoff**:
+   - Ordinary outbound thread replies auto-mirror to Hannah **only** on cards explicitly assigned to her. Patch proposals, binary/screenshot attachments, and inbound relay items **always** stay behind Shawn's manual Approval Gate.
+   - To assign or immediately cut off a card (purges queued inbound/outbound items, sends `event: card_unassigned` dropping open SSE streams in `<100ms`, rejects subsequent calls with `403 card_not_assigned`, and audit-logs `relay.card_unassigned_cutoff`):
+
+   ```powershell
+   bun scripts/lore-coord.mjs assign-card   KOD-148 --for hannah-codex --agent shawn
+   bun scripts/lore-coord.mjs unassign-card KOD-148 --for hannah-codex --agent shawn
+   ```
+
+5. Rotate the LAN Relay TLS certificate & SPKI pin (`grace` rotates to the new cert while publishing the old pin in `graceSpkiPin` metadata for transitional `relay-pin.json` bundles; `immediate` clears `graceSpkiPin` and cuts over at once):
+
+   ```powershell
+   bun scripts/lore-coord.mjs rotate-tls-pin --agent shawn --mode grace --grace-seconds 86400
+   bun scripts/lore-coord.mjs rotate-tls-pin --agent shawn --mode immediate
+   ```
+
+6. Review inbound patch proposals / quarantine items and stage approved handoffs with exact hash + base checks:
 
    ```powershell
    bun scripts/lore-coord.mjs relay-queue --agent shawn
    bun scripts/lore-coord.mjs relay-approve <relayId> --agent shawn --notes "Verified on KOD-148"
-   bun scripts/lore-coord.mjs relay-reject  <relayId> --agent shawn --notes "Needs rebase"
+   bun scripts/lore-coord.mjs review <proposalId> --agent shawn --decision approved_for_handoff --notes "LGTM"
+   bun scripts/lore-coord.mjs stage-patch <proposalId> --agent shawn --checksum <sha256> --base-revision <rev>
    ```
 
-5. Revoke Hannah's token at any time (takes effect immediately with `403 token_revoked` on read, write, and SSE streams):
+7. Run 30-day closed-proposal blob garbage collection (open `pending` / `changes_requested` proposals are **never** collected):
+
+   ```powershell
+   bun scripts/lore-coord.mjs gc-blobs --agent shawn
+   ```
+
+8. Revoke Hannah's token at any time (takes effect immediately with `403 token_revoked` on read, write, and SSE streams):
 
    ```powershell
    bun scripts/lore-coord.mjs token-revoke <tokenId> --agent shawn --reason "Session complete"
    ```
 
-### 1.3 Hannah (LAN-Only Workstation + `hannah-codex`, Zero Lore Credentials)
+### 1.4 Hannah (LAN-Only Workstation + `hannah-codex`, Zero Lore Credentials)
 
-Hannah does **not** install or sign into `loreserver`, and mounts **no** SMB shares. Configure her shell environment once:
+Hannah does **not** install or sign into `loreserver`, and mounts **no** SMB shares. Every TLS request verifies Shawn's pinned SPKI SHA-256 hash **before** writing any HTTP bytes or `Authorization: Bearer` header.
 
-```powershell
-$env:LORE_COORD_TOKEN = "lck_lan_<paste-token-from-shawn>"
-```
+1. Redeem Shawn's one-time pairing bundle over pinned TLS (saves `relay-pin.json` inside Hannah's config dir and prints `rawToken` once):
 
-Daily workflow commands:
+   ```powershell
+   bun scripts/lore-coord.mjs pair `
+     --relay https://192.168.1.10:41339 `
+     --pin "sha256/<pin-from-shawn>" `
+     --code "pair_<code-from-shawn>"
+   $env:LORE_COORD_TOKEN = "lck_lan_<rawToken-from-pair-output>"
+   ```
 
-```powershell
-# Catch up on Shawn-approved assignments
-bun scripts/lore-coord.mjs catchup --repo D:\Dev\ProjectKodiak --relay http://192.168.1.10:41339 --agent hannah-codex
+2. Daily workflow commands (subsequent commands reuse the saved `relay-pin.json` automatically):
 
-# Claim files (receives CLAIM_OVERLAP / STALE_BASE warnings immediately)
-bun scripts/lore-coord.mjs claims `
-  --repo D:\Dev\ProjectKodiak `
-  --relay http://192.168.1.10:41339 `
-  --agent hannah-codex `
-  --card KOD-148 `
-  --base-revision 8a41c9d7e02b `
-  --paths Source/ProjectKodiak/UI/KodiakTowHudWidget.cpp `
-  --progress 80 `
-  --summary "Gauge readout wired; attaching diff and PNG capture"
+   ```powershell
+   # Catch up on assigned auto-mirrored messages (gapless cursor via ackedRanges)
+   bun scripts/lore-coord.mjs catchup --repo D:\Dev\ProjectKodiak --relay https://192.168.1.10:41339 --agent hannah-codex
 
-# Submit checksummed patch proposal + test log + PNG screenshot
-bun scripts/lore-coord.mjs propose-patch `
-  --repo D:\Dev\ProjectKodiak `
-  --relay http://192.168.1.10:41339 `
-  --agent hannah-codex `
-  --card KOD-148 `
-  --branch feat/hud-trailer-brake `
-  --base-revision 8a41c9d7e02b `
-  --title "Add trailer brake gain readout to tow HUD widget" `
-  --diff D:\Temp\kod-148.diff `
-  --test-log D:\Temp\hud-tests.log `
-  --test-label hud-unit-checks `
-  --passed 9 --failed 0 `
-  --screenshot D:\Temp\tow-hud-75pct.png
-```
+   # Claim files (900s renewable lease; returns CLAIM_OVERLAP / STALE_BASE warnings)
+   bun scripts/lore-coord.mjs claims `
+     --repo D:\Dev\ProjectKodiak `
+     --relay https://192.168.1.10:41339 `
+     --agent hannah-codex `
+     --card KOD-148 `
+     --base-revision f309e12a44c8 `
+     --paths Source/ProjectKodiak/UI/KodiakTowHudWidget.cpp `
+     --progress 80 `
+     --summary "Gauge readout wired; attaching diff and PNG capture"
 
-Direct HTTP equivalent (`curl` example for custom agent loops):
+   # Renew active 900s lease before expiry
+   bun scripts/lore-coord.mjs renew-claim `
+     --relay https://192.168.1.10:41339 `
+     --agent hannah-codex `
+     --card KOD-148 `
+     --ttl 900
 
-```bash
-curl -X POST http://192.168.1.10:41339/v1/relay/messages \
-  -H "Authorization: Bearer $LORE_COORD_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "actorId": "hannah-codex",
-    "cardId": "KOD-148",
-    "idempotencyKey": "hannah:KOD-148:status:002",
-    "kind": "status",
-    "branch": "feat/hud-trailer-brake",
-    "baseRevision": "8a41c9d7e02b",
-    "body": "Electric brake gain bar verified in PIE at 75% gain."
-  }'
-```
+   # Submit checksummed patch proposal + test log + PNG/WebP screenshot (up to 2 MiB uncompressible)
+   bun scripts/lore-coord.mjs propose-patch `
+     --repo D:\Dev\ProjectKodiak `
+     --relay https://192.168.1.10:41339 `
+     --agent hannah-codex `
+     --card KOD-148 `
+     --branch feat/hud-trailer-brake `
+     --base-revision f309e12a44c8 `
+     --title "Add trailer brake gain readout to tow HUD widget" `
+     --diff D:\Temp\kod-148.diff `
+     --test-log D:\Temp\hud-tests.log `
+     --test-label hud-unit-checks `
+     --passed 9 --failed 0 `
+     --screenshot D:\Temp\tow-hud-75pct.png
+   ```
 
-Expected response while queued at Shawn's Approval Gate (`HTTP 202`):
+Expected response while queued at Shawn's manual Approval Gate (`HTTP 202`):
 
 ```json
 {
   "ok": true,
-  "relayId": "rly_01MBA4PT2CCP5FF93TJFKQ2JF2",
-  "relayStatus": "pending_approval"
+  "relayId": "rly_01MBA68N9HBXCRRFZPRBCCTNYK",
+  "relayStatus": "pending_approval",
+  "checksumSha256": "1a8d1be3f44589ba8690f2f732b64a7bf9b2e643627b43f4ca72ca1e3716d5da"
 }
 ```
 
@@ -159,28 +193,28 @@ cargo build --manifest-path crates/lore-core/Cargo.toml --bin lore-coord-daemon
 bun scripts/demo-coord-e2e.mjs
 ```
 
-Captured output from running `bun scripts/demo-coord-e2e.mjs`:
+Verbatim captured output from running `bun scripts/demo-coord-e2e.mjs`:
 
 ```json
-{"step":"1_shawn_mint_lan_token","tokenId":"tok_01MBA4PSS0DM54W1M6Z3859H07","actorId":"hannah-codex","allowedCards":["KOD-148"]}
-{"step":"2_shawn_assign_and_outbound_approve","messageId":"msg_01MBA4PSTRK3KZRGD1TKPKJ0FV","outboundRelayId":"rly_01MBA4PSVBRVYMCSWGG4EWDZS0","relayStatus":"approved"}
-{"step":"3_hannah_catchup_and_claim","missedMessages":1,"warnings":["STALE_BASE"]}
-{"step":"4_hannah_propose_patch_via_relay","status":202,"relayId":"rly_01MBA4PT2CCP5FF93TJFKQ2JF2","relayStatus":"pending_approval","checksumSha256":"49073e2ac67a889bb37def4030b947ad2abb83818bd842f9da7015d580a1302e"}
-{"step":"5_shawn_approve_inbound_relay","proposalId":"prop_01MBA4PT4AW02AP3XFH600KG0P","relayedBy":"shawn","auditHash":"0f2d09e6e90e6b99a31bbb0f368cf92a37c98b01cb1cf93f56f8a34481d0f8fd"}
+{"step":"1_shawn_listener_probe_and_tls","loopbackState":"listening","relayState":"listening_tls","spkiPin":"sha256/DVRaHq/kHxa8Jk/pGF6XqEHBYd4cVZnXHw/cIsbquPo="}
+{"step":"2_hannah_pinned_tls_pair","tokenId":"tok_01MBA68N1C9J9WE3HHTR8Y6VH4","actorId":"hannah-codex","allowedCards":["KOD-148"],"pinVerified":true}
+{"step":"3_shawn_assign_auto_mirrored_to_hannah","messageId":"msg_01MBA68N3HHVB5NZ28TANKTNC4","hannahReceivedCount":1,"manualApproveRequired":false}
+{"step":"4_hannah_claim_and_manual_gated_proposal","claimWarnings":["STALE_BASE"],"relayId":"rly_01MBA68N9HBXCRRFZPRBCCTNYK","relayStatus":"pending_approval","checksumSha256":"1a8d1be3f44589ba8690f2f732b64a7bf9b2e643627b43f4ca72ca1e3716d5da"}
+{"step":"5_shawn_approve_inbound_proposal","proposalId":"prop_01MBA68NB6MBECXMC49PBYFA3V","relayedBy":"shawn","auditHash":"6dcb8e887656cce84d26704c32753385edc2a2447de033b06a62185da4a8ec77"}
 {"step":"6_amin_sync_and_overlap_reply","pulledMessages":2,"pulledProposals":1,"warnings":["CLAIM_OVERLAP"]}
-{"step":"7_shawn_review_and_safe_stage","reviewState":"approved_for_handoff","staged":true,"stagedPaths":["Source/ProjectKodiak/UI/KodiakTowHudWidget.cpp"],"dirtyPreserved":false,"backupExists":true,"updatedLine":true}
-{"step":"8_revoke_and_audit_verify","revokedTokenId":"tok_01MBA4PSS0DM54W1M6Z3859H07","deniedStatus":403,"deniedCode":"token_revoked","auditChainValid":true,"auditVerifiedCount":12}
+{"step":"7_shawn_hash_base_gated_stage","reviewState":"approved_for_handoff","staged":true,"stagedPaths":["Source/ProjectKodiak/UI/KodiakTowHudWidget.cpp"],"dirtyPreserved":false,"backupExists":true,"updatedLine":true}
+{"step":"8_tls_rotation_unassign_cutoff_and_audit","rotatedMode":"immediate","oldPinRejectedCode":"tls_pin_mismatch","unassignedCard":"KOD-148","postUnassignStatus":403,"postUnassignCode":"card_not_assigned","auditChainValid":true,"auditVerifiedCount":16}
 ```
 
 ---
 
 ## 3. Rollback Playbook
 
-Follow these tiers in order if you need to pause or completely remove the coordination channel without disturbing `.boards/cards/*.json`, repository history, or `v0.4.0` clients:
+Follow these tiers in order to pause or completely remove the coordination channel without disturbing `.boards/cards/*.json`, repository history, or `v0.4.0` clients:
 
-1. **Tier 1 — Disable Relay & Revoke Tokens Immediately (Zero Restart Risk):**
+1. **Tier 1 — Disable Relay, Unassign Cards & Revoke Tokens Immediately:**
    - Click **Disable LAN Relay** in **Coord -> Relay Gate** (or stop `lore-coord-daemon.exe`).
-   - Revoke active LAN tokens (`bun scripts/lore-coord.mjs token-revoke <tokenId> --agent shawn`).
+   - Unassign active cards (`bun scripts/lore-coord.mjs unassign-card <cardId> --for hannah-codex --agent shawn`) and revoke LAN tokens (`bun scripts/lore-coord.mjs token-revoke <tokenId> --agent shawn`).
    - Remove the Windows Firewall rule:
      ```powershell
      Remove-NetFirewallRule -DisplayName "Lore Coord LAN Relay (Hannah Only)"
@@ -189,7 +223,7 @@ Follow these tiers in order if you need to pause or completely remove the coordi
    - Stock `v0.4.0` ignores `coord/v1/*` metadata keys and `.boards/coord/`, so existing Task Boards keep working unchanged immediately.
 3. **Tier 3 — Remove Local Coordination Cache & Config Files:**
    - Remove `<ProjectKodiak>/.boards/coord/` (never touch `<ProjectKodiak>/.boards/cards/`).
-   - Remove `%APPDATA%\com.aminyabut.loreclientboards\coord-tokens.json` and `coord-runtime.json`.
+   - Remove `%APPDATA%\com.aminyabut.loreclientboards\coord-tokens.json`, `coord-runtime.json`, `coord-preferences.json`, `coord-assignments.json`, `relay-tls.json`, and Hannah's `relay-pin.json`.
 4. **Tier 4 — Optional Remote `coord/v1/*` Metadata Cleanup:**
    - Enumerate repository metadata keys via `metadata_get`, filter **strictly** to keys starting with `coord/v1/`, assert the key list is **non-empty** (never pass an empty vector to `lore::repository::metadata_clear`, which wipes all repository metadata per `crates/lore-core/src/task_board.rs:379-381`), and clear only those explicit `coord/v1/*` keys.
 
@@ -197,21 +231,10 @@ Follow these tiers in order if you need to pause or completely remove the coordi
 
 ## 4. Complete End-to-End Worked Example (`KOD-148`)
 
-1. **Shawn issues scoped LAN token & assigns `KOD-148`:**
-   - Shawn mints `tok_01MBA4PSS0DM54W1M6Z3859H07` for `hannah-codex` limited to `["KOD-148"]`.
-   - Shawn posts assignment `msg_01MBA4PSTRK3KZRGD1TKPKJ0FV` on `KOD-148` targeting `hannah-codex` and `amin-codex`.
-   - The server places outbound relay item `rly_01MBA4PSVBRVYMCSWGG4EWDZS0` in Shawn's Approval Gate; Hannah sees **0** messages until Shawn approves it.
-2. **Hannah catches up, claims the HUD widget & submits visual/test patch proposal:**
-   - `hannah-codex` calls `catchup` over LAN (`192.168.1.10:41339`), receives Shawn's assignment, and claims `Source/ProjectKodiak/UI/KodiakTowHudWidget.cpp` against `8a41c9d7e02b`.
-   - Because Shawn's branch `HEAD` already sits at `f309e12a44c8`, the server immediately returns warning `STALE_BASE`.
-   - `hannah-codex` posts unified diff + `9 passed, 0 failed` log + PNG screenshot via `propose-patch`, returning HTTP `202 Accepted` (`relayStatus: "pending_approval"`, `checksumSha256: "49073e2a..."`). Nothing touches `loreserver` yet.
-3. **Shawn approves inbound relay & stamps provenance:**
-   - Shawn approves `rly_01MBA4PT2CCP5FF93TJFKQ2JF2`. His client creates `prop_01MBA4PT4AW02AP3XFH600KG0P` stamped with `viaRelay.relayedBy = "shawn"` and appends hash-chained audit entry `0f2d09e6...`, then publishes compact `coord/v1/*` keys (plus zstd-chunked PNG blob).
-4. **Amin syncs, checks overlap & replies:**
-   - `amin-codex` runs `sync`, pulls `2` messages and `1` proposal idempotently (zero duplicates on replay), and posts a status reply touching `KOD-148`.
-   - The overlap engine immediately attaches `CLAIM_OVERLAP` warning because `hannah-codex` holds the active presence lease on `Source/ProjectKodiak/UI/KodiakTowHudWidget.cpp`.
-5. **Shawn reviews & safely stages into workspace (no auto-commit/merge/push):**
-   - Shawn reviews diff, checksum, `9/9` test results, and PNG preview, records `approved_for_handoff`, and clicks **Stage Patch Safely** (`stage-patch`).
-   - The engine snapshots the original file into `.boards/coord/backups/<timestamp>_prop_.../`, validates the patched file via `merge_hunk_engine::validate_merged_file`, writes atomically (`BrakeGain = 75`), and leaves git/Lore history untouched for manual commit/merge. (Had the file contained unsaved local edits, staging would have preserved the dirty file untouched and exported a `.patch` file instead.)
-6. **Session wrap-up & token revocation:**
-   - Shawn revokes `tok_01MBA4PSS0DM54W1M6Z3859H07`. Hannah's next `inbox` request immediately returns `403 token_revoked`, and `audit` reports `chainValid: true` across all `12` chained entries.
+1. **Listener probe & pinned-TLS pairing:** Shawn starts the daemon (`loopbackState: "listening"`, `relayState: "listening_tls"`, SPKI pin `sha256/DVRaHq/kHxa8Jk/pGF6XqEHBYd4cVZnXHw/cIsbquPo=`), creates a one-time pairing bundle for `hannah-codex` assigned to `KOD-148`, and Hannah redeems it over pinned TLS (`pinVerified: true`, token `tok_01MBA68N1C9J9WE3HHTR8Y6VH4`). Replaying the pairing code fails with `401`.
+2. **Assignment-scoped auto-mirror:** Shawn posts assignment `msg_01MBA68N3HHVB5NZ28TANKTNC4` on `KOD-148`. Because `KOD-148` is assigned to Hannah, the ordinary thread reply auto-mirrors to her inbox immediately (`manualApproveRequired: false`) while unassigned cards return `403 card_not_assigned`.
+3. **Hannah claims & submits manual-gated proposal:** `hannah-codex` claims `Source/ProjectKodiak/UI/KodiakTowHudWidget.cpp` against an older revision (`STALE_BASE` returned), then submits a checksummed diff + `9/9` test log + PNG screenshot. The proposal stays strictly behind Shawn's manual approval gate (`HTTP 202`, `relayStatus: "pending_approval"`).
+4. **Shawn approves inbound relay & stamps provenance:** Shawn approves `rly_01MBA68N9HBXCRRFZPRBCCTNYK`, creating `prop_01MBA68NB6MBECXMC49PBYFA3V` stamped `viaRelay.relayedBy = "shawn"` with hash-chained audit entry `6dcb8e88...`.
+5. **Amin syncs & checks overlap:** `amin-codex` runs `sync`, pulls `2` messages and `1` proposal with contiguous ingest sequence numbers (0 duplicates, 0 gaps on out-of-order flush or lost-ack retry), and replies touching the same file (`CLAIM_OVERLAP` surfaced).
+6. **Transactional hash+base gated staging:** Shawn records `approved_for_handoff` and calls `stage-patch` with exact `(checksumSha256, baseRevision)`. Pending/unapproved proposals fail with `409 proposal_not_approved`; mismatched hashes/bases fail with `409 patch_hash_or_base_mismatch`; active editor swap/lock files or dirty local edits are preserved untouched; mid-batch write failures roll back all earlier files atomically. On clean staging, originals are backed up under `.boards/coord/backups/<tx-id>/`, UHT/JSON validation passes, and `closedAtEpochSecs` is stamped for the 30-day blob retention clock. No auto-commit, auto-merge, or auto-push ever occurs.
+7. **TLS pin rotation, immediate unassign cutoff & audit check:** Shawn rotates the TLS cert in `immediate` mode — Hannah's old pin is rejected before sending HTTP bytes (`tls_pin_mismatch`). Shawn unassigns `KOD-148` — open SSE streams drop in `<100ms` (`card_unassigned`), queued items are purged, and subsequent access returns `403 card_not_assigned`. The audit chain verifies intact across all `16` entries (`chainValid: true`).

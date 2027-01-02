@@ -36,13 +36,19 @@ async fn main() {
     let actor_id = parse_arg(&args, "--actor").unwrap_or_else(|| "local-user".to_owned());
     let loopback_port: u16 = parse_arg(&args, "--port")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+        .unwrap_or_else(|| {
+            lore_core::coord_channel::load_coord_preferences(&config_dir).loopback_port
+        });
     let relay_enabled = has_flag(&args, "--relay");
-    let relay_bind_addr =
-        parse_arg(&args, "--relay-addr").unwrap_or_else(|| "127.0.0.1".to_owned());
+    let relay_bind_addr = parse_arg(&args, "--relay-addr").unwrap_or_else(|| {
+        lore_core::coord_channel::load_coord_preferences(&config_dir).relay_bind_addr
+    });
     let relay_port: u16 = parse_arg(&args, "--relay-port")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+        .unwrap_or_else(|| {
+            lore_core::coord_channel::load_coord_preferences(&config_dir).relay_port
+        });
+    let strict_ports = has_flag(&args, "--strict-ports");
 
     let opts = CoordServerOptions {
         repository_path: repo,
@@ -53,6 +59,7 @@ async fn main() {
         relay_enabled,
         relay_bind_addr,
         relay_port,
+        graceful_port_conflict: !strict_ports,
     };
 
     match start_coord_server(opts).await {

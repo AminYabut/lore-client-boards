@@ -2589,7 +2589,25 @@ const zhCNStatic = {
   coordBoardWorkers: '{{count}} 位活跃',
   coordDrawerClose: '关闭抽屉',
   coordActionFailed: '协作操作失败',
-  coordActionDone: '协作状态已更新'
+  coordActionDone: '协作状态已更新',
+  coordPortConflictTitle: '监听端口冲突 ({{code}})',
+  coordRelayTlsPin: 'TLS SPKI 指纹：{{pin}}',
+  coordRelayGracePin: '过渡指纹：{{pin}}（有效期至 {{expires}}）',
+  coordRelayCopyPin: '复制指纹',
+  coordRelayRotateGrace: '轮换 TLS（过渡）',
+  coordRelayRotateImmediate: '轮换 TLS（立即）',
+  coordRelayPairCreate: '生成配对包',
+  coordRelayPairActor: '配对成员',
+  coordRelayPairCards: '分配卡片（逗号分隔）',
+  coordRelayPairCopy: '复制配对包',
+  coordRelayAssignedTitle: '已分配中继卡片（仅自动镜像普通回复）',
+  coordRelayAssignCard: '分配卡片',
+  coordRelayUnassignCutoff: '取消分配并立即切断',
+  coordRelayAssignedEmpty: '当前没有为局域网中继分配任何卡片。',
+  coordLeaseExpiredBadge: '租约已过期',
+  coordRenewLease: '续租 900s',
+  coordGcBlobs: '清理过期附件 (30天)',
+  coordGcBlobsDone: '清理完成：本地 {{deletedLocal}} / 远端 {{deletedRemote}} 已删除（受保护开放附件 {{protected}}）'
 } as const
 
 export default zhCNStatic

@@ -8,14 +8,19 @@ import {
   changeFilePath,
   EMPTY_COORD_SNAPSHOT,
   type CoordAccessToken,
+  type CoordBlobGcReport,
   type CoordMintedTokenResult,
+  type CoordPairingBundle,
   type CoordPatchProposal,
   type CoordReadCursor,
+  type CoordRelayCardAssignment,
   type CoordRelayQueueItem,
   type CoordRuntimeInfo,
   type CoordSnapshot,
   type CoordStageResult,
   type CoordSyncResult,
+  type CoordTlsRotateResult,
+  type CoordUnassignCutoffResult,
   type TaskBoardListResult,
   type TaskBoardSyncResult,
   type TaskCard
@@ -132,7 +137,19 @@ export interface NativeBinding {
   coordUpdateClaim?(root: string, requestJson: string): Promise<string>
   coordProposePatch?(root: string, requestJson: string): Promise<string>
   coordReviewProposal?(root: string, proposalId: string, requestJson: string): Promise<string>
-  coordStageProposal?(root: string, actorId: string, proposalId: string): Promise<string>
+  coordStageProposal?(
+    root: string,
+    actorId: string,
+    proposalId: string,
+    expectedChecksumSha256?: string | null,
+    expectedBaseRevision?: string | null
+  ): Promise<string>
+  coordAssignCard?(root: string, cardId: string, actorId: string, assignedBy: string): Promise<string>
+  coordUnassignCard?(root: string, cardId: string, actorId: string, unassignedBy: string): Promise<string>
+  coordRenewClaim?(root: string, actorId: string, cardId?: string | null, ttlSeconds?: number | null): Promise<string>
+  coordGcBlobs?(root: string): Promise<string>
+  coordCreatePairingBundle?(root: string, payloadJson: string): Promise<string>
+  coordRotateTlsPin?(root: string, payloadJson: string): Promise<string>
   coordRelayDecide?(root: string, relayId: string, approve: boolean, decidedBy: string, notes: string): Promise<string>
   coordConfigureServer?(optionsJson: string): Promise<string>
   coordManageToken?(root: string, action: string, payloadJson: string): Promise<string>
@@ -779,9 +796,68 @@ export function createGateway(binding: NativeBinding) {
     if (!binding.coordReviewProposal) throw new ReaderError('reader_unsupported')
     return receive<CoordPatchProposal>(binding.coordReviewProposal(root, proposalId, JSON.stringify(request)))
   }
-  async function coordStageProposal(root: string, actorId: string, proposalId: string): Promise<CoordStageResult> {
+  async function coordStageProposal(
+    root: string,
+    actorId: string,
+    proposalId: string,
+    expectedChecksumSha256?: string | null,
+    expectedBaseRevision?: string | null
+  ): Promise<CoordStageResult> {
     if (!binding.coordStageProposal) throw new ReaderError('reader_unsupported')
-    return receive<CoordStageResult>(binding.coordStageProposal(root, actorId, proposalId))
+    return receive<CoordStageResult>(
+      binding.coordStageProposal(
+        root,
+        actorId,
+        proposalId,
+        expectedChecksumSha256 ?? null,
+        expectedBaseRevision ?? null
+      )
+    )
+  }
+  async function coordAssignCard(
+    root: string,
+    cardId: string,
+    actorId: string,
+    assignedBy: string
+  ): Promise<CoordRelayCardAssignment> {
+    if (!binding.coordAssignCard) throw new ReaderError('reader_unsupported')
+    return receive<CoordRelayCardAssignment>(binding.coordAssignCard(root, cardId, actorId, assignedBy))
+  }
+  async function coordUnassignCard(
+    root: string,
+    cardId: string,
+    actorId: string,
+    unassignedBy: string
+  ): Promise<CoordUnassignCutoffResult> {
+    if (!binding.coordUnassignCard) throw new ReaderError('reader_unsupported')
+    return receive<CoordUnassignCutoffResult>(binding.coordUnassignCard(root, cardId, actorId, unassignedBy))
+  }
+  async function coordRenewClaim(
+    root: string,
+    actorId: string,
+    cardId?: string | null,
+    ttlSeconds?: number | null
+  ): Promise<unknown> {
+    if (!binding.coordRenewClaim) throw new ReaderError('reader_unsupported')
+    return receive<unknown>(binding.coordRenewClaim(root, actorId, cardId ?? null, ttlSeconds ?? null))
+  }
+  async function coordGcBlobs(root: string): Promise<CoordBlobGcReport> {
+    if (!binding.coordGcBlobs) throw new ReaderError('reader_unsupported')
+    return receive<CoordBlobGcReport>(binding.coordGcBlobs(root))
+  }
+  async function coordCreatePairingBundle(
+    root: string,
+    payload: { actorId: string; allowedCards: string[]; ttlSeconds?: number }
+  ): Promise<CoordPairingBundle> {
+    if (!binding.coordCreatePairingBundle) throw new ReaderError('reader_unsupported')
+    return receive<CoordPairingBundle>(binding.coordCreatePairingBundle(root, JSON.stringify(payload)))
+  }
+  async function coordRotateTlsPin(
+    root: string,
+    payload: { mode: 'grace' | 'immediate'; graceSeconds?: number }
+  ): Promise<CoordTlsRotateResult> {
+    if (!binding.coordRotateTlsPin) throw new ReaderError('reader_unsupported')
+    return receive<CoordTlsRotateResult>(binding.coordRotateTlsPin(root, JSON.stringify(payload)))
   }
   async function coordRelayDecide(
     root: string,
@@ -802,9 +878,12 @@ export function createGateway(binding: NativeBinding) {
     relayEnabled: boolean
     relayBindAddr: string
     relayPort: number
+    gracefulPortConflict?: boolean
   }): Promise<CoordRuntimeInfo> {
     if (!binding.coordConfigureServer) throw new ReaderError('reader_unsupported')
-    return receive<CoordRuntimeInfo>(binding.coordConfigureServer(JSON.stringify({ configDir: '', ...options })))
+    return receive<CoordRuntimeInfo>(
+      binding.coordConfigureServer(JSON.stringify({ configDir: '', gracefulPortConflict: true, ...options }))
+    )
   }
   async function coordEnsureLoopbackServer(root: string, actorId: string): Promise<CoordRuntimeInfo | null> {
     if (!binding.coordConfigureServer) return null
@@ -815,10 +894,11 @@ export function createGateway(binding: NativeBinding) {
     return coordConfigureServer({
       repositoryPath: root,
       actorId,
-      loopbackPort: 0,
+      loopbackPort: 41338,
       relayEnabled: false,
       relayBindAddr: '127.0.0.1',
-      relayPort: 41339
+      relayPort: 41339,
+      gracefulPortConflict: true
     })
   }
   async function coordMintToken(
@@ -887,6 +967,12 @@ export function createGateway(binding: NativeBinding) {
     coordProposePatch,
     coordReviewProposal,
     coordStageProposal,
+    coordAssignCard,
+    coordUnassignCard,
+    coordRenewClaim,
+    coordGcBlobs,
+    coordCreatePairingBundle,
+    coordRotateTlsPin,
     coordRelayDecide,
     coordConfigureServer,
     coordEnsureLoopbackServer,

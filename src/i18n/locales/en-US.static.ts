@@ -2730,7 +2730,25 @@ const enUSStatic = {
   coordBoardWorkers: '{{count}} active',
   coordDrawerClose: 'Close drawer',
   coordActionFailed: 'Coordination action failed',
-  coordActionDone: 'Updated coordination channel'
+  coordActionDone: 'Updated coordination channel',
+  coordPortConflictTitle: 'Listener port conflict ({{code}})',
+  coordRelayTlsPin: 'TLS SPKI Pin: {{pin}}',
+  coordRelayGracePin: 'Grace Pin: {{pin}} (until {{expires}})',
+  coordRelayCopyPin: 'Copy Pin',
+  coordRelayRotateGrace: 'Rotate TLS (Grace)',
+  coordRelayRotateImmediate: 'Rotate TLS (Immediate)',
+  coordRelayPairCreate: 'Create Pairing Bundle',
+  coordRelayPairActor: 'Pair actor',
+  coordRelayPairCards: 'Assigned cards (comma-separated)',
+  coordRelayPairCopy: 'Copy Bundle',
+  coordRelayAssignedTitle: 'Assigned Relay Cards (Auto-Mirror Replies Only)',
+  coordRelayAssignCard: 'Assign Card',
+  coordRelayUnassignCutoff: 'Unassign & Cut Off',
+  coordRelayAssignedEmpty: 'No cards are currently assigned for LAN relay mirroring.',
+  coordLeaseExpiredBadge: 'LEASE EXPIRED',
+  coordRenewLease: 'Renew 900s',
+  coordGcBlobs: 'GC Expired Blobs (30d)',
+  coordGcBlobsDone: 'GC done: {{deletedLocal}} local / {{deletedRemote}} remote deleted ({{protected}} open protected)'
 } as const
 
 export default enUSStatic

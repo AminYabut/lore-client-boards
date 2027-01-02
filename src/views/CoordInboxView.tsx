@@ -45,6 +45,11 @@ export function CoordInboxView(p: {
 
   const relayBindAddr = signal('127.0.0.1')
   const relayPort = signal('41339')
+  const pairActor = signal('hannah-codex')
+  const pairCards = signal('KOD-148')
+  const lastPairingJson = signal('')
+  const assignCardId = signal('')
+  const assignActorId = signal('hannah-codex')
   const mintActor = signal('hannah-codex')
   const mintCards = signal('KOD-148')
   const lastMintedRaw = signal('')
@@ -202,7 +207,13 @@ export function CoordInboxView(p: {
     if (!repoRoot) return
     error.set('')
     try {
-      const result = await gateway.coordStageProposal(repoRoot, currentActor(), proposal.proposalId)
+      const result = await gateway.coordStageProposal(
+        repoRoot,
+        currentActor(),
+        proposal.proposalId,
+        proposal.checksumSha256,
+        proposal.baseRevision
+      )
       await refresh()
       if (result.dirtyPreserved) {
         flashNotice(fmt('coordProposalDirtyPreserved', { backupDir: result.backupDir }))
@@ -210,6 +221,87 @@ export function CoordInboxView(p: {
         flashNotice(fmt('coordProposalStagedOk', { count: result.stagedPaths.length, backupDir: result.backupDir }))
       }
       void desk.refresh()
+    } catch (err) {
+      error.set(err instanceof Error && err.message ? err.message : t('coordActionFailed'))
+    }
+  }
+
+  async function rotateTls(mode: 'grace' | 'immediate') {
+    const repoRoot = root()
+    if (!repoRoot) return
+    error.set('')
+    try {
+      await gateway.coordRotateTlsPin(repoRoot, { mode })
+      await refresh()
+      flashNotice(t('coordActionDone'))
+    } catch (err) {
+      error.set(err instanceof Error && err.message ? err.message : t('coordActionFailed'))
+    }
+  }
+
+  async function createPairingBundle() {
+    const repoRoot = root()
+    if (!repoRoot) return
+    error.set('')
+    try {
+      const allowedCards = pairCards()
+        .split(',')
+        .map((c) => c.trim())
+        .filter(Boolean)
+      const bundle = await gateway.coordCreatePairingBundle(repoRoot, {
+        actorId: pairActor().trim() || 'hannah-codex',
+        allowedCards
+      })
+      lastPairingJson.set(JSON.stringify(bundle, null, 2))
+      await refresh()
+    } catch (err) {
+      error.set(err instanceof Error && err.message ? err.message : t('coordActionFailed'))
+    }
+  }
+
+  async function assignRelayCard() {
+    const repoRoot = root()
+    const cardId = assignCardId().trim()
+    const actorId = assignActorId().trim()
+    if (!repoRoot || !cardId || !actorId) return
+    error.set('')
+    try {
+      await gateway.coordAssignCard(repoRoot, cardId, actorId, currentActor())
+      assignCardId.set('')
+      await refresh()
+      flashNotice(t('coordActionDone'))
+    } catch (err) {
+      error.set(err instanceof Error && err.message ? err.message : t('coordActionFailed'))
+    }
+  }
+
+  async function unassignRelayCard(cardId: string, actorId: string) {
+    const repoRoot = root()
+    if (!repoRoot) return
+    error.set('')
+    try {
+      await gateway.coordUnassignCard(repoRoot, cardId, actorId, currentActor())
+      await refresh()
+      flashNotice(t('coordActionDone'))
+    } catch (err) {
+      error.set(err instanceof Error && err.message ? err.message : t('coordActionFailed'))
+    }
+  }
+
+  async function gcExpiredBlobs() {
+    const repoRoot = root()
+    if (!repoRoot) return
+    error.set('')
+    try {
+      const report = await gateway.coordGcBlobs(repoRoot)
+      await refresh()
+      flashNotice(
+        fmt('coordGcBlobsDone', {
+          deletedLocal: report.deletedLocalBlobs,
+          deletedRemote: report.deletedRemoteKeys,
+          protected: report.protectedBlobs
+        })
+      )
     } catch (err) {
       error.set(err instanceof Error && err.message ? err.message : t('coordActionFailed'))
     }
@@ -375,6 +467,25 @@ export function CoordInboxView(p: {
         >
           <Icon name="triangle-alert" size={13} tone="destructive" />
           <Text style={{ fontSize: 11, color: token('destructive'), flex: 1 }}>{error()}</Text>
+        </View>
+      </If>
+
+      <If when={(snapshot().serverRuntime?.listenerHealth?.diagnostics?.length ?? 0) > 0}>
+        <View
+          testID="coord-port-conflict-banner"
+          class="px-3 py-2 gap-1"
+          style={{ backgroundColor: token('orange'), borderBottomWidth: 1, borderColor: token('alert') }}
+        >
+          <Each of={snapshot().serverRuntime?.listenerHealth?.diagnostics ?? []} key={(d) => d.address}>
+            {(diag) => (
+              <View style={{ gap: 1 }}>
+                <Text style={{ fontSize: 11, fontWeight: '600', color: token('alert') }}>
+                  {fmt('coordPortConflictTitle', { code: diag().code })}: {diag().message}
+                </Text>
+                <Text style={{ fontSize: 10, color: token('foreground') }}>{diag().remediationHint}</Text>
+              </View>
+            )}
+          </Each>
         </View>
       </If>
 
@@ -804,6 +915,175 @@ export function CoordInboxView(p: {
                 onPress={() => void toggleRelay(!snapshot().serverRuntime?.relayEnabled)}
               />
             </View>
+            <If when={snapshot().serverRuntime?.relaySpkiPin}>
+              <View style={{ gap: 4 }}>
+                <View class="gap-2 flex-row items-center">
+                  <Text
+                    style={{
+                      fontSize: 9,
+                      fontFamily: 'monospace',
+                      color: token('success'),
+                      flex: 1,
+                      userSelect: 'text'
+                    }}
+                  >
+                    {fmt('coordRelayTlsPin', { pin: snapshot().serverRuntime?.relaySpkiPin ?? '' })}
+                  </Text>
+                  <Action
+                    id="coord-relay-copy-pin"
+                    compact
+                    glyph="copy"
+                    label={t('coordRelayCopyPin')}
+                    onPress={() => void Clipboard.writeText(snapshot().serverRuntime?.relaySpkiPin ?? '')}
+                  />
+                </View>
+                <If when={snapshot().serverRuntime?.relayGraceSpkiPin}>
+                  <Text style={{ fontSize: 9, fontFamily: 'monospace', color: token('alert'), userSelect: 'text' }}>
+                    {fmt('coordRelayGracePin', {
+                      pin: snapshot().serverRuntime?.relayGraceSpkiPin ?? '',
+                      expires: snapshot().serverRuntime?.relayGraceExpiresAtUtc ?? ''
+                    })}
+                  </Text>
+                </If>
+                <View class="gap-1.5 flex-row" style={{ flexWrap: 'wrap' }}>
+                  <Action
+                    id="coord-relay-rotate-grace"
+                    compact
+                    label={t('coordRelayRotateGrace')}
+                    onPress={() => void rotateTls('grace')}
+                  />
+                  <Action
+                    id="coord-relay-rotate-immediate"
+                    compact
+                    danger
+                    label={t('coordRelayRotateImmediate')}
+                    onPress={() => void rotateTls('immediate')}
+                  />
+                </View>
+              </View>
+            </If>
+          </View>
+
+          <If when={snapshot().serverRuntime?.relayEnabled}>
+            <View
+              style={{
+                padding: 10,
+                gap: 6,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: token('border'),
+                backgroundColor: token('card')
+              }}
+            >
+              <View class="gap-2 flex-row items-center">
+                <View class="flex-1">
+                  <FieldInput
+                    id="coord-pair-actor"
+                    label={t('coordRelayPairActor')}
+                    placeholder={t('coordRelayPairActor')}
+                    value={pairActor()}
+                    mono
+                    set={(next) => pairActor.set(next)}
+                  />
+                </View>
+                <View class="flex-1">
+                  <FieldInput
+                    id="coord-pair-cards"
+                    label={t('coordRelayPairCards')}
+                    placeholder={t('coordRelayPairCards')}
+                    value={pairCards()}
+                    mono
+                    set={(next) => pairCards.set(next)}
+                  />
+                </View>
+                <Action
+                  id="coord-pair-create"
+                  compact
+                  primary
+                  glyph="key-round"
+                  label={t('coordRelayPairCreate')}
+                  onPress={() => void createPairingBundle()}
+                />
+              </View>
+              <If when={lastPairingJson()}>
+                <View class="gap-2 flex-row items-center">
+                  <Text
+                    style={{ fontSize: 9, fontFamily: 'monospace', color: token('alert'), flex: 1, userSelect: 'text' }}
+                  >
+                    {lastPairingJson()}
+                  </Text>
+                  <Action
+                    id="coord-pair-copy"
+                    compact
+                    glyph="copy"
+                    label={t('coordRelayPairCopy')}
+                    onPress={() => void Clipboard.writeText(lastPairingJson())}
+                  />
+                </View>
+              </If>
+            </View>
+          </If>
+
+          <View
+            style={{
+              padding: 10,
+              gap: 6,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: token('border'),
+              backgroundColor: token('card')
+            }}
+          >
+            <Text class="text-foreground text-xs font-semibold">{t('coordRelayAssignedTitle')}</Text>
+            <View class="gap-2 flex-row items-center">
+              <View style={{ width: 120 }}>
+                <FieldInput
+                  id="coord-assign-card"
+                  label={t('coordComposerCard')}
+                  placeholder="KOD-148"
+                  value={assignCardId()}
+                  mono
+                  set={(next) => assignCardId.set(next)}
+                />
+              </View>
+              <View class="flex-1">
+                <FieldInput
+                  id="coord-assign-actor"
+                  label={t('coordTokenActorPlaceholder')}
+                  placeholder="hannah-codex"
+                  value={assignActorId()}
+                  mono
+                  set={(next) => assignActorId.set(next)}
+                />
+              </View>
+              <Action
+                id="coord-assign-submit"
+                compact
+                primary
+                label={t('coordRelayAssignCard')}
+                onPress={() => void assignRelayCard()}
+              />
+            </View>
+            <If when={!snapshot().assignedRelayCards.length}>
+              <Text class="text-muted-foreground text-xs">{t('coordRelayAssignedEmpty')}</Text>
+            </If>
+            <Each of={snapshot().assignedRelayCards} key={(a) => `${a.cardId}:${a.actorId}`}>
+              {(entry) => (
+                <View class="gap-2 flex-row items-center">
+                  <Text style={{ fontSize: 10, fontFamily: 'monospace', color: token('brand'), fontWeight: '600' }}>
+                    {entry().cardId}
+                  </Text>
+                  <Text style={{ fontSize: 10, color: token('foreground'), flex: 1 }}>{entry().actorId}</Text>
+                  <Action
+                    id={`coord-unassign-${entry().cardId}`}
+                    compact
+                    danger
+                    label={t('coordRelayUnassignCutoff')}
+                    onPress={() => void unassignRelayCard(entry().cardId, entry().actorId)}
+                  />
+                </View>
+              )}
+            </Each>
           </View>
 
           <If when={!snapshot().relayQueue.length}>
@@ -908,6 +1188,13 @@ export function CoordInboxView(p: {
                 glyph="key-round"
                 label={t('coordTokenMint')}
                 onPress={() => void mintToken()}
+              />
+              <Action
+                id="coord-gc-blobs"
+                compact
+                glyph="trash-2"
+                label={t('coordGcBlobs')}
+                onPress={() => void gcExpiredBlobs()}
               />
             </View>
             <If when={lastMintedRaw()}>

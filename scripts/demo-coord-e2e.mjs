@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 /**
  * Runnable local 3-client coordination channel E2E simulation for ProjectKodiak.
- * Exercises Shawn (host + LAN relay), Hannah (LAN-only Codex CLI), and Amin (remote peer)
- * using isolated temp directories under D:\Temp and prints JSON receipts per step.
+ * Exercises Shawn (host + pinned-TLS LAN relay), Hannah (LAN-only Codex CLI with SPKI pinning),
+ * and Amin (remote peer) using isolated temp directories under D:\Temp and prints JSON receipts.
  */
 
 import { spawn, spawnSync } from 'node:child_process'
@@ -85,6 +85,7 @@ async function main() {
   const aminRepo = tempDir('amin')
   const aminCfg = tempDir('amin-cfg')
   const hannahRepo = tempDir('hannah')
+  const hannahCfg = tempDir('hannah-cfg')
   const assets = tempDir('assets')
 
   ensureDir(join(shawnRepo, 'Source', 'ProjectKodiak', 'UI'))
@@ -113,9 +114,13 @@ async function main() {
     sharedRemote,
     '--actor',
     'shawn',
+    '--port',
+    '0',
     '--relay',
     '--relay-addr',
-    '127.0.0.1'
+    '127.0.0.1',
+    '--relay-port',
+    '0'
   ])
   const amin = await startDaemon([
     '--repo',
@@ -125,30 +130,50 @@ async function main() {
     '--shared-remote-dir',
     sharedRemote,
     '--actor',
-    'amin'
+    'amin',
+    '--port',
+    '0'
   ])
 
   try {
-    const relayUrl = `http://127.0.0.1:${shawn.info.relayPort}`
-    const minted = cli([
-      'token-mint',
+    const relayUrl = `https://127.0.0.1:${shawn.info.relayPort}`
+    const status = cli(['status', '--config-dir', shawnCfg, '--agent', 'shawn'])
+    const spkiPin = status.body.spkiPin
+    receipt('1_shawn_listener_probe_and_tls', {
+      loopbackState: status.body.listenerHealth.loopbackState,
+      relayState: status.body.listenerHealth.relayState,
+      spkiPin
+    })
+
+    const pairInit = cli([
+      'pair-init',
       '--config-dir',
       shawnCfg,
       '--agent',
       'shawn',
       '--for',
       'hannah-codex',
-      '--transport',
-      'lan_relay',
       '--cards',
       'KOD-148'
     ])
-    const hannahToken = minted.body.rawToken
-    const hannahTokenId = minted.body.token.tokenId
-    receipt('1_shawn_mint_lan_token', {
+    const paired = cli([
+      'pair',
+      '--relay',
+      relayUrl,
+      '--pin',
+      spkiPin,
+      '--code',
+      pairInit.body.pairingCode,
+      '--config-dir',
+      hannahCfg
+    ])
+    const hannahToken = paired.body.rawToken
+    const hannahTokenId = paired.body.token.tokenId
+    receipt('2_hannah_pinned_tls_pair', {
       tokenId: hannahTokenId,
-      actorId: minted.body.token.actorId,
-      allowedCards: minted.body.token.allowedCards
+      actorId: paired.body.token.actorId,
+      allowedCards: paired.body.token.allowedCards,
+      pinVerified: true
     })
 
     const assign = cli([
@@ -172,19 +197,12 @@ async function main() {
       '--body',
       'Wire electric trailer brake gain readout on tow HUD widget and attach PIE capture.'
     ])
-    const outQueue = cli(['relay-queue', '--config-dir', shawnCfg, '--agent', 'shawn'])
-    const outRelayId = outQueue.body.queue[0].relayId
-    const outApprove = cli(['relay-approve', outRelayId, '--config-dir', shawnCfg, '--agent', 'shawn'])
-    receipt('2_shawn_assign_and_outbound_approve', {
-      messageId: assign.body.result.message.messageId,
-      outboundRelayId: outRelayId,
-      relayStatus: outApprove.body.item.status
-    })
-
-    const hCatchup = cli([
-      'catchup',
+    const hInbox = cli([
+      'inbox',
       '--repo',
       hannahRepo,
+      '--config-dir',
+      hannahCfg,
       '--relay',
       relayUrl,
       '--token',
@@ -192,10 +210,18 @@ async function main() {
       '--agent',
       'hannah-codex'
     ])
+    receipt('3_shawn_assign_auto_mirrored_to_hannah', {
+      messageId: assign.body.result.message.messageId,
+      hannahReceivedCount: hInbox.body.messages.length,
+      manualApproveRequired: false
+    })
+
     const hClaim = cli([
       'claims',
       '--repo',
       hannahRepo,
+      '--config-dir',
+      hannahCfg,
       '--relay',
       relayUrl,
       '--token',
@@ -213,15 +239,12 @@ async function main() {
       '--summary',
       'Gauge readout wired; attaching diff and PNG capture'
     ])
-    receipt('3_hannah_catchup_and_claim', {
-      missedMessages: hCatchup.body.catchup.missedMessages.length,
-      warnings: hClaim.body.result.warnings.map((w) => w.code)
-    })
-
     const hProp = cli([
       'propose-patch',
       '--repo',
       hannahRepo,
+      '--config-dir',
+      hannahCfg,
       '--relay',
       relayUrl,
       '--token',
@@ -233,7 +256,7 @@ async function main() {
       '--branch',
       'feat/hud-trailer-brake',
       '--base-revision',
-      '8a41c9d7e02b',
+      'f309e12a44c8',
       '--title',
       'Add trailer brake gain readout to tow HUD widget',
       '--diff',
@@ -251,8 +274,8 @@ async function main() {
       '--idempotency-key',
       'hannah:KOD-148:prop:001'
     ])
-    receipt('4_hannah_propose_patch_via_relay', {
-      status: hProp.body.status,
+    receipt('4_hannah_claim_and_manual_gated_proposal', {
+      claimWarnings: hClaim.body.result.warnings.map((w) => w.code),
       relayId: hProp.body.relayId,
       relayStatus: hProp.body.relayStatus,
       checksumSha256: hProp.body.checksumSha256
@@ -260,7 +283,8 @@ async function main() {
 
     const inboundApprove = cli(['relay-approve', hProp.body.relayId, '--config-dir', shawnCfg, '--agent', 'shawn'])
     const proposalId = inboundApprove.body.item.proposal.proposalId
-    receipt('5_shawn_approve_inbound_relay', {
+    const propChecksum = inboundApprove.body.item.proposal.checksumSha256
+    receipt('5_shawn_approve_inbound_proposal', {
       proposalId,
       relayedBy: inboundApprove.body.item.proposal.author.viaRelay.relayedBy,
       auditHash: inboundApprove.body.item.proposal.author.viaRelay.auditHash
@@ -306,8 +330,19 @@ async function main() {
       '--notes',
       'Checksum, 9/9 tests, and PNG screenshot verified.'
     ])
-    const stage = cli(['stage-patch', proposalId, '--config-dir', shawnCfg, '--agent', 'shawn'])
-    receipt('7_shawn_review_and_safe_stage', {
+    const stage = cli([
+      'stage-patch',
+      proposalId,
+      '--config-dir',
+      shawnCfg,
+      '--agent',
+      'shawn',
+      '--checksum',
+      propChecksum,
+      '--base-revision',
+      'f309e12a44c8'
+    ])
+    receipt('7_shawn_hash_base_gated_stage', {
       reviewState: review.body.proposal.reviewState,
       staged: stage.body.result.staged,
       stagedPaths: stage.body.result.stagedPaths,
@@ -316,11 +351,13 @@ async function main() {
       updatedLine: readFileSync(hudPath, 'utf8').includes('BrakeGain = 75')
     })
 
-    const revoked = cli(['token-revoke', hannahTokenId, '--config-dir', shawnCfg, '--agent', 'shawn'])
-    const denied = cli([
+    const rotated = cli(['rotate-tls-pin', '--config-dir', shawnCfg, '--agent', 'shawn', '--mode', 'immediate'])
+    const stalePinBlocked = cli([
       'inbox',
       '--repo',
       hannahRepo,
+      '--config-dir',
+      hannahCfg,
       '--relay',
       relayUrl,
       '--token',
@@ -328,18 +365,46 @@ async function main() {
       '--agent',
       'hannah-codex'
     ])
+    const unassign = cli([
+      'unassign-card',
+      'KOD-148',
+      '--config-dir',
+      shawnCfg,
+      '--agent',
+      'shawn',
+      '--for',
+      'hannah-codex'
+    ])
+    const deniedAfterUnassign = cli([
+      'thread',
+      'KOD-148',
+      '--repo',
+      hannahRepo,
+      '--config-dir',
+      hannahCfg,
+      '--relay',
+      relayUrl,
+      '--pin',
+      rotated.body.spkiPin,
+      '--token',
+      hannahToken,
+      '--agent',
+      'hannah-codex'
+    ])
     const audit = cli(['audit', '--config-dir', shawnCfg, '--agent', 'shawn'])
-    receipt('8_revoke_and_audit_verify', {
-      revokedTokenId: revoked.body.token.tokenId,
-      deniedStatus: denied.body.status,
-      deniedCode: denied.body.error.code,
+    receipt('8_tls_rotation_unassign_cutoff_and_audit', {
+      rotatedMode: rotated.body.mode,
+      oldPinRejectedCode: stalePinBlocked.body.error.code,
+      unassignedCard: unassign.body.result.cardId,
+      postUnassignStatus: deniedAfterUnassign.body.status,
+      postUnassignCode: deniedAfterUnassign.body.error.code,
       auditChainValid: audit.body.audit.chainValid,
       auditVerifiedCount: audit.body.audit.verifiedCount
     })
   } finally {
     shawn.stop()
     amin.stop()
-    for (const dir of [sharedRemote, shawnRepo, shawnCfg, aminRepo, aminCfg, hannahRepo, assets]) {
+    for (const dir of [sharedRemote, shawnRepo, shawnCfg, aminRepo, aminCfg, hannahRepo, hannahCfg, assets]) {
       rmSync(dir, { recursive: true, force: true })
     }
   }
