@@ -12,7 +12,7 @@ enum Policy {
 
 /// 只持有在途仓库的弱引用。相同目录的别名在进入锁表前已经规范化，异步等待
 /// 不占用工作线程。设备账户、未选择工作区的设置和授权使用独立的设备队列。
-fn writer(path: Option<&str>) -> Arc<tokio::sync::Mutex<()>> {
+pub(super) fn writer(path: Option<&str>) -> Arc<tokio::sync::Mutex<()>> {
     type Gate = tokio::sync::Mutex<()>;
     static GATES: OnceLock<Mutex<HashMap<String, Weak<Gate>>>> = OnceLock::new();
     let mut gates = GATES

@@ -1061,9 +1061,12 @@ fn error_response(err: &LoreCommandError) -> Response {
         "idempotency_conflict"
         | "proposal_not_approved"
         | "patch_hash_or_base_mismatch"
+        | "head_revision_unavailable"
+        | "workspace_dirty_or_staged"
         | "dirty_workspace_blocked"
         | "toctou_workspace_modified"
         | "stage_transaction_rolled_back"
+        | "stage_rollback_unverified"
         | "PORT_IN_USE" => StatusCode::CONFLICT,
         "credential_detected"
         | "checksum_mismatch"
@@ -1082,6 +1085,56 @@ fn error_response(err: &LoreCommandError) -> Response {
         })),
     )
         .into_response()
+}
+
+fn stage_error_response(err: &coord_channel::StageProposalError) -> Response {
+    let status = match err.code {
+        "token_revoked"
+        | "forbidden"
+        | "scope_denied"
+        | "card_not_permitted"
+        | "card_not_assigned"
+        | "management_loopback_only" => StatusCode::FORBIDDEN,
+        "unauthorized" | "token_expired" => StatusCode::UNAUTHORIZED,
+        "not_found" => StatusCode::NOT_FOUND,
+        "idempotency_conflict"
+        | "proposal_not_approved"
+        | "patch_hash_or_base_mismatch"
+        | "head_revision_unavailable"
+        | "workspace_dirty_or_staged"
+        | "dirty_workspace_blocked"
+        | "toctou_workspace_modified"
+        | "stage_transaction_rolled_back"
+        | "stage_rollback_unverified"
+        | "PORT_IN_USE" => StatusCode::CONFLICT,
+        "credential_detected"
+        | "checksum_mismatch"
+        | "executable_payload_forbidden"
+        | "validation_failed" => StatusCode::UNPROCESSABLE_ENTITY,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("code".to_owned(), json!(err.code));
+    err_obj.insert("message".to_owned(), json!(err.message));
+    if let Some(verified) = err.rollback_verified {
+        err_obj.insert("rollbackVerified".to_owned(), json!(verified));
+    }
+    if !err.unverified_paths.is_empty() {
+        err_obj.insert("unverifiedPaths".to_owned(), json!(err.unverified_paths));
+    }
+    if !err.blocking_paths.is_empty() {
+        err_obj.insert("blockingPaths".to_owned(), json!(err.blocking_paths));
+    }
+    if let Some(head) = &err.resolved_head_revision {
+        err_obj.insert("resolvedHeadRevision".to_owned(), json!(head));
+    }
+    let mut top = serde_json::Map::new();
+    top.insert("ok".to_owned(), json!(false));
+    if let Some(verified) = err.rollback_verified {
+        top.insert("rollbackVerified".to_owned(), json!(verified));
+    }
+    top.insert("error".to_owned(), Value::Object(err_obj));
+    (status, Json(Value::Object(top))).into_response()
 }
 
 fn authorize(
@@ -1189,6 +1242,7 @@ fn maybe_auto_mirror_or_queue_outbound(
     state: &AppState,
     message: &CoordMessage,
     proposal: Option<&PatchProposal>,
+    current_head: Option<&str>,
 ) {
     if message.sender.via_relay.is_some() {
         return;
@@ -1240,13 +1294,14 @@ fn maybe_auto_mirror_or_queue_outbound(
     // Auto-mirror ONLY ordinary thread messages on explicitly assigned cards.
     if !is_proposal && card_is_assigned {
         let mut backend = state.backend();
-        let _ = coord_channel::decide_relay_item(
+        let _ = coord_channel::decide_relay_item_with_head(
             &state.repo_root,
             backend.as_mut(),
             &item.relay_id,
             true,
             "auto-mirror:assigned-card",
             &format!("Auto-mirrored outbound thread message on assigned card {card_id}"),
+            current_head,
         );
     }
 }
@@ -1311,7 +1366,8 @@ async fn handle_snapshot(State(state): State<Arc<AppState>>, headers: HeaderMap)
     if let Err(resp) = authorize(&state, &headers, CoordScope::Read, None) {
         return resp;
     }
-    let snapshot = coord_channel::build_snapshot(&state.repo_root, Some(&state.config_dir));
+    let snapshot =
+        coord_channel::build_snapshot_async(&state.repo_root, Some(&state.config_dir)).await;
     Json(json!({ "ok": true, "snapshot": snapshot })).into_response()
 }
 
@@ -1393,11 +1449,23 @@ async fn handle_thread(
                 || p.author.id.eq_ignore_ascii_case(&tok.actor_id)
         });
     }
+    let head = coord_channel::resolve_head_revision_async(&state.repo_root)
+        .await
+        .ok();
+    let mut warnings = Vec::new();
+    if head.is_none() {
+        warnings.push(coord_channel::head_unknown_warning(
+            Some(&card_id),
+            Some(&tok.actor_id),
+        ));
+    }
     Json(json!({
         "ok": true,
         "cardId": card_id,
+        "branchHead": head,
         "messages": messages,
         "proposals": proposals,
+        "warnings": warnings,
     }))
     .into_response()
 }
@@ -1504,12 +1572,20 @@ async fn handle_post_message(
     if req.actor_id.trim().is_empty() {
         req.actor_id = tok.actor_id.clone();
     }
+    let head = coord_channel::resolve_head_revision_async(&state.repo_root)
+        .await
+        .ok();
     let mut backend = state.backend();
-    match coord_channel::post_message(&state.repo_root, backend.as_mut(), Some(&tok.token_id), req)
-    {
+    match coord_channel::post_message_with_head(
+        &state.repo_root,
+        backend.as_mut(),
+        Some(&tok.token_id),
+        req,
+        head.as_deref(),
+    ) {
         Ok(res) => {
             if !res.deduplicated {
-                maybe_auto_mirror_or_queue_outbound(&state, &res.message, None);
+                maybe_auto_mirror_or_queue_outbound(&state, &res.message, None, head.as_deref());
                 state.emit_change("message", &res.message.message_id);
             }
             let status = if res.deduplicated {
@@ -1567,7 +1643,15 @@ async fn handle_catchup(
         Err(resp) => return resp,
     };
     let actor = q.actor.unwrap_or_else(|| tok.actor_id.clone());
-    let mut bundle = coord_channel::catchup_for_actor(&state.repo_root, &actor, q.since_seq);
+    let head = coord_channel::resolve_head_revision_async(&state.repo_root)
+        .await
+        .ok();
+    let mut bundle = coord_channel::catchup_for_actor_with_head(
+        &state.repo_root,
+        &actor,
+        q.since_seq,
+        head.as_deref(),
+    );
     if state.is_relay {
         let (approved_msgs, approved_props) = approved_outbound_ids(&state.repo_root);
         bundle.missed_messages.retain(|m| {
@@ -1609,9 +1693,17 @@ async fn handle_claim(
     } else if req.actor_id.trim().is_empty() {
         req.actor_id = tok.actor_id.clone();
     }
+    let head = coord_channel::resolve_head_revision_async(&state.repo_root)
+        .await
+        .ok();
     let mut backend = state.backend();
-    match coord_channel::update_claim(&state.repo_root, backend.as_mut(), Some(&tok.token_id), req)
-    {
+    match coord_channel::update_claim_with_head(
+        &state.repo_root,
+        backend.as_mut(),
+        Some(&tok.token_id),
+        req,
+        head.as_deref(),
+    ) {
         Ok(res) => {
             state.emit_change("presence", &tok.actor_id);
             Json(json!({ "ok": true, "result": res })).into_response()
@@ -1824,12 +1916,25 @@ async fn handle_propose_patch(
     if req.actor_id.trim().is_empty() {
         req.actor_id = tok.actor_id.clone();
     }
+    let head = coord_channel::resolve_head_revision_async(&state.repo_root)
+        .await
+        .ok();
     let mut backend = state.backend();
-    match coord_channel::propose_patch(&state.repo_root, backend.as_mut(), Some(&tok.token_id), req)
-    {
+    match coord_channel::propose_patch_with_head(
+        &state.repo_root,
+        backend.as_mut(),
+        Some(&tok.token_id),
+        req,
+        head.as_deref(),
+    ) {
         Ok(res) => {
             if !res.deduplicated {
-                maybe_auto_mirror_or_queue_outbound(&state, &res.message, Some(&res.proposal));
+                maybe_auto_mirror_or_queue_outbound(
+                    &state,
+                    &res.message,
+                    Some(&res.proposal),
+                    head.as_deref(),
+                );
                 state.emit_change("proposal", &res.proposal.proposal_id);
             }
             let status = if res.deduplicated {
@@ -1902,7 +2007,7 @@ async fn handle_stage_proposal(
             Err(resp) => return resp,
         }
     };
-    match coord_channel::stage_patch_proposal_with_options(
+    match coord_channel::stage_patch_proposal_async(
         &state.repo_root,
         Some(&tok.token_id),
         &proposal_id,
@@ -1912,12 +2017,14 @@ async fn handle_stage_proposal(
             expected_base_revision: parsed.expected_base_revision,
             fail_after_write_index: parsed.fail_after_write_index,
         },
-    ) {
+    )
+    .await
+    {
         Ok(res) => {
             state.emit_change("proposal_staged", &res.proposal_id);
             Json(json!({ "ok": true, "result": res })).into_response()
         }
-        Err(err) => error_response(&err),
+        Err(err) => stage_error_response(&err),
     }
 }
 
@@ -1955,8 +2062,11 @@ async fn handle_relay_approve(
         }
     };
     let decider = parsed.decided_by.unwrap_or_else(|| tok.actor_id.clone());
+    let head = coord_channel::resolve_head_revision_async(&state.repo_root)
+        .await
+        .ok();
     let mut backend = state.backend();
-    match coord_channel::decide_relay_item(
+    match coord_channel::decide_relay_item_with_head(
         &state.repo_root,
         backend.as_mut(),
         &relay_id,
@@ -1966,6 +2076,7 @@ async fn handle_relay_approve(
             .notes
             .as_deref()
             .unwrap_or("Approved via Shawn relay gate"),
+        head.as_deref(),
     ) {
         Ok(item) => {
             state.emit_change("relay_approved", &item.relay_id);
@@ -1994,8 +2105,11 @@ async fn handle_relay_reject(
         }
     };
     let decider = parsed.decided_by.unwrap_or_else(|| tok.actor_id.clone());
+    let head = coord_channel::resolve_head_revision_async(&state.repo_root)
+        .await
+        .ok();
     let mut backend = state.backend();
-    match coord_channel::decide_relay_item(
+    match coord_channel::decide_relay_item_with_head(
         &state.repo_root,
         backend.as_mut(),
         &relay_id,
@@ -2005,6 +2119,7 @@ async fn handle_relay_reject(
             .notes
             .as_deref()
             .unwrap_or("Rejected via Shawn relay gate"),
+        head.as_deref(),
     ) {
         Ok(item) => {
             state.emit_change("relay_rejected", &item.relay_id);
@@ -2779,13 +2894,26 @@ mod tests {
         let shawn_repo = temp_dir_on_d("tls-shawn");
         let shawn_cfg = temp_dir_on_d("tls-shawn-cfg");
         let amin_repo = temp_dir_on_d("tls-amin");
-        std::fs::create_dir_all(shawn_repo.path().join("Source/ProjectKodiak/UI")).unwrap();
-        let widget_file = shawn_repo.path().join("Source/ProjectKodiak/UI/Hud.cpp");
+        let shawn_repo_str = crate::lore_adapter::coord_bridge::test_init_offline_repo(
+            shawn_repo.path(),
+            "kodiak-srv-test",
+            "shawn",
+        )
+        .await;
+        let shawn_repo_root = PathBuf::from(&shawn_repo_str);
+        std::fs::create_dir_all(shawn_repo_root.join("Source/ProjectKodiak/UI")).unwrap();
+        let widget_file = shawn_repo_root.join("Source/ProjectKodiak/UI/Hud.cpp");
         std::fs::write(&widget_file, "void RenderHud()\n{\n    int Gain = 0;\n}\n").unwrap();
-        coord_channel::set_branch_head_override(shawn_repo.path(), "rev1").unwrap();
+        let rev1 = crate::lore_adapter::coord_bridge::test_stage_and_commit(
+            &shawn_repo_root,
+            vec!["Source/ProjectKodiak/UI/Hud.cpp".to_owned()],
+            "Initial Hud.cpp",
+            "shawn",
+        )
+        .await;
 
         let shawn_server = start_coord_server(CoordServerOptions {
-            repository_path: shawn_repo.path().to_path_buf(),
+            repository_path: shawn_repo_root.clone(),
             config_dir: shawn_cfg.path().to_path_buf(),
             shared_remote_dir: Some(remote.path().to_path_buf()),
             actor_id: "shawn".to_owned(),
@@ -2820,7 +2948,7 @@ mod tests {
         let busy_port = occupied.local_addr().unwrap().port();
         let conflict_cfg = temp_dir_on_d("conflict-cfg");
         let conflict_srv = start_coord_server(CoordServerOptions {
-            repository_path: shawn_repo.path().to_path_buf(),
+            repository_path: shawn_repo_root.clone(),
             config_dir: conflict_cfg.path().to_path_buf(),
             shared_remote_dir: None,
             actor_id: "probe".to_owned(),
@@ -2954,7 +3082,7 @@ mod tests {
             "cardId": "KOD-148",
             "idempotencyKey": "tls-prop-1",
             "branch": "main",
-            "baseRevision": "rev1",
+            "baseRevision": rev1,
             "title": "Brake gain HUD",
             "summary": "Verified visually",
             "unifiedDiff": diff,
@@ -3008,21 +3136,36 @@ mod tests {
             Some(r#"{"actorId":"shawn","decision":"approved_for_handoff","notes":"LGTM"}"#),
         )
         .await;
-        let (st_code, _) = http_req(
+        let (st_code, st_body) = http_req(
             lb_port,
             "POST",
             &format!("/v1/coord/proposals/{prop_id}/stage"),
             Some(&shawn_tok),
             Some(
-                &json!({ "expectedChecksumSha256": checksum, "expectedBaseRevision": "rev1" })
+                &json!({ "expectedChecksumSha256": checksum, "expectedBaseRevision": rev1 })
                     .to_string(),
             ),
         )
         .await;
-        assert_eq!(st_code, 200);
+        assert_eq!(st_code, 200, "stage failed: {st_body}");
+        let st_json: Value = serde_json::from_str(&st_body).unwrap();
+        assert_eq!(st_json["result"]["staged"], true);
+        assert_eq!(st_json["result"]["resolvedHeadRevision"], rev1);
         assert!(std::fs::read_to_string(&widget_file)
             .unwrap()
             .contains("int Gain = 75;"));
+        let post_stage = crate::lore_adapter::coord_bridge::inspect_workspace(
+            &shawn_repo_root,
+            &["Source/ProjectKodiak/UI/Hud.cpp".to_owned()],
+            None,
+            "shawn",
+        )
+        .await
+        .unwrap();
+        assert!(post_stage
+            .file_entries
+            .iter()
+            .any(|e| e.path == "Source/ProjectKodiak/UI/Hud.cpp" && e.flag_staged));
 
         // 7. Live SSE cutoff in <100ms on card unassign + queued reply purge + 403 card_not_assigned.
         let tcp_sse = TcpStream::connect(("127.0.0.1", relay_port)).await.unwrap();
@@ -3128,7 +3271,7 @@ mod tests {
         .unwrap();
         assert_eq!(ok_rot, 200);
 
-        let audit = coord_channel::verify_audit_trail(shawn_repo.path(), None);
+        let audit = coord_channel::verify_audit_trail(&shawn_repo_root, None);
         assert!(audit.chain_valid);
         assert!(audit
             .entries

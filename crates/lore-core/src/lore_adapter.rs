@@ -47,12 +47,13 @@ use lore::lock::{
 use lore::notification::{LoreNotificationSubscribeArgs, LoreNotificationUnsubscribeArgs};
 use lore::repository::{
     LoreRepositoryCloneArgs, LoreRepositoryConfigGetArgs, LoreRepositoryCreateArgs,
-    LoreRepositoryCreateMetadata, LoreRepositoryDumpArgs, LoreRepositoryGcArgs,
-    LoreRepositoryInfoArgs, LoreRepositoryInstanceCloneArgs, LoreRepositoryInstanceListArgs,
-    LoreRepositoryInstancePruneArgs, LoreRepositoryListArgs, LoreRepositoryMetadataClearArgs,
-    LoreRepositoryMetadataGetArgs, LoreRepositoryMetadataSetArgs, LoreRepositoryReleaseArgs,
-    LoreRepositoryRenameArgs, LoreRepositoryStatusArgs, LoreRepositoryUpdatePathArgs,
-    LoreRepositoryVerifyFragmentArgs, LoreRepositoryVerifyStateArgs, LoreVfsType,
+    LoreRepositoryCreateMetadata, LoreRepositoryDumpArgs, LoreRepositoryFlushArgs,
+    LoreRepositoryGcArgs, LoreRepositoryInfoArgs, LoreRepositoryInstanceCloneArgs,
+    LoreRepositoryInstanceListArgs, LoreRepositoryInstancePruneArgs, LoreRepositoryListArgs,
+    LoreRepositoryMetadataClearArgs, LoreRepositoryMetadataGetArgs, LoreRepositoryMetadataSetArgs,
+    LoreRepositoryReleaseArgs, LoreRepositoryRenameArgs, LoreRepositoryStatusArgs,
+    LoreRepositoryUpdatePathArgs, LoreRepositoryVerifyFragmentArgs, LoreRepositoryVerifyStateArgs,
+    LoreVfsType,
 };
 use lore::revision::{
     LoreRevisionAmendArgs, LoreRevisionBisectArgs, LoreRevisionCherryPickAbortArgs,
@@ -101,6 +102,7 @@ pub(crate) mod auth;
 pub(crate) mod branch;
 pub(crate) mod composition;
 mod configuration;
+pub(crate) mod coord_bridge;
 mod external_tools;
 mod file_content;
 pub(crate) mod history;

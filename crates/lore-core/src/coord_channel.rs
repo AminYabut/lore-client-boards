@@ -70,6 +70,8 @@ const FORBIDDEN_EXECUTABLE_EXTS: &[&str] = &[
 ];
 
 static REPO_LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> = OnceLock::new();
+static REPO_ASYNC_LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
 static TOKEN_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static SECRET_PATTERNS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
 
@@ -84,6 +86,20 @@ fn lock_repo(repo_root: &Path) -> std::sync::Arc<Mutex<()>> {
         guard
             .entry(key)
             .or_insert_with(|| std::sync::Arc::new(Mutex::new(()))),
+    )
+}
+
+fn lock_repo_async(repo_root: &Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let key = repo_root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let map = REPO_ASYNC_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    std::sync::Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
     )
 }
 
@@ -217,6 +233,7 @@ pub struct CoordEvidence {
 pub enum CoordWarningCode {
     ClaimOverlap,
     StaleBase,
+    HeadUnknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -596,11 +613,69 @@ pub struct StageProposalResult {
     pub proposal_id: String,
     pub staged: bool,
     pub dirty_preserved: bool,
+    pub resolved_head_revision: String,
     pub staged_paths: Vec<String>,
+    pub verified_staged_paths: Vec<String>,
     pub dirty_paths: Vec<String>,
     pub backup_dir: String,
     pub exported_patch_path: Option<String>,
     pub warnings: Vec<CoordWarning>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageProposalError {
+    pub code: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocking_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_head_revision: Option<String>,
+}
+
+impl StageProposalError {
+    fn simple(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            rollback_verified: None,
+            unverified_paths: Vec::new(),
+            blocking_paths: Vec::new(),
+            resolved_head_revision: None,
+        }
+    }
+}
+
+impl From<LoreCommandError> for StageProposalError {
+    fn from(err: LoreCommandError) -> Self {
+        Self::simple(err.code, err.message)
+    }
+}
+
+impl From<StageProposalError> for LoreCommandError {
+    fn from(err: StageProposalError) -> Self {
+        let mut msg = err.message;
+        if let Some(verified) = err.rollback_verified {
+            msg.push_str(&format!(" [rollbackVerified={verified}]"));
+        }
+        if !err.unverified_paths.is_empty() {
+            msg.push_str(&format!(
+                " [unverifiedPaths={}]",
+                err.unverified_paths.join(",")
+            ));
+        }
+        if !err.blocking_paths.is_empty() {
+            msg.push_str(&format!(
+                " [blockingPaths={}]",
+                err.blocking_paths.join(",")
+            ));
+        }
+        LoreCommandError::new(err.code, msg)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1617,10 +1692,6 @@ fn coord_dir(repo_root: &Path, create: bool) -> Result<PathBuf, LoreCommandError
         if !local_ignore.exists() {
             let _ = write_resolved_file_atomically(&local_ignore, b"*\n");
         }
-        // Keep .boards/ ignored when inside a Lore repo without altering existing cards.
-        if repo_root.join(".lore").exists() || repo_root.join(".urc").exists() {
-            let _ = task_board::board_ignore_directory(&repo_root.to_string_lossy());
-        }
     }
     Ok(coord)
 }
@@ -1830,6 +1901,7 @@ struct DiffHunk {
 struct FilePatch {
     path: String,
     is_new_file: bool,
+    is_delete_file: bool,
     hunks: Vec<DiffHunk>,
 }
 
@@ -1852,10 +1924,19 @@ fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>, LoreCommandError> {
             let old_hdr = lines[i].trim_start_matches("--- ").trim();
             let new_hdr = lines[i + 1].trim_start_matches("+++ ").trim();
             let is_new_file = old_hdr == "/dev/null";
-            let raw_path = new_hdr
-                .strip_prefix("b/")
-                .unwrap_or(new_hdr)
-                .trim_matches('"');
+            let is_delete_file = new_hdr == "/dev/null";
+            if is_new_file && is_delete_file {
+                return Err(LoreCommandError::new(
+                    "validation_failed",
+                    "Patch entry cannot have both /dev/null source and target",
+                ));
+            }
+            let raw_path = if is_delete_file {
+                old_hdr.strip_prefix("a/").unwrap_or(old_hdr)
+            } else {
+                new_hdr.strip_prefix("b/").unwrap_or(new_hdr)
+            }
+            .trim_matches('"');
             let normalized = normalize_coord_paths(&[raw_path.to_owned()])?;
             let path = normalized
                 .into_iter()
@@ -1904,6 +1985,7 @@ fn parse_unified_diff(diff: &str) -> Result<Vec<FilePatch>, LoreCommandError> {
             patches.push(FilePatch {
                 path,
                 is_new_file,
+                is_delete_file,
                 hunks,
             });
         } else {
@@ -1923,6 +2005,12 @@ fn apply_file_patch(original: Option<&str>, patch: &FilePatch) -> Result<String,
     if patch.is_new_file && original.is_some() {
         return Err(format!(
             "Target new file '{}' already exists in workspace",
+            patch.path
+        ));
+    }
+    if patch.is_delete_file && original.is_none() {
+        return Err(format!(
+            "Target deleted file '{}' does not exist in base revision",
             patch.path
         ));
     }
@@ -2006,6 +2094,15 @@ fn apply_file_patch(original: Option<&str>, patch: &FilePatch) -> Result<String,
         }
     }
     out.extend_from_slice(&orig_lines[cursor..]);
+    if patch.is_delete_file {
+        if out.iter().any(|l| !l.is_empty()) {
+            return Err(format!(
+                "Delete patch for '{}' did not remove all baseline lines",
+                patch.path
+            ));
+        }
+        return Ok(String::new());
+    }
     let mut rendered = out.join(eol);
     if had_trailing_newline && !rendered.is_empty() && !rendered.ends_with('\n') {
         rendered.push_str(eol);
@@ -2315,44 +2412,50 @@ fn idempotency_lookup_key(project_id: &str, actor_id: &str, key: &str) -> String
     format!("{project_id}|{actor_id}|{key}")
 }
 
-pub fn set_branch_head_override(repo_root: &Path, revision: &str) -> Result<(), LoreCommandError> {
-    let path = coord_dir(repo_root, true)?.join("head_revision");
-    write_resolved_file_atomically(&path, revision.trim().as_bytes())
-        .map_err(|e| LoreCommandError::new("coord_io_failed", format!("write head_revision: {e}")))
+pub async fn resolve_head_revision_async(repo_root: &Path) -> Result<String, LoreCommandError> {
+    crate::lore_adapter::coord_bridge::resolve_head_revision(repo_root).await
 }
 
 pub fn resolve_branch_head_revision(repo_root: &Path) -> Option<String> {
-    let override_path = repo_root
-        .join(BOARDS_DIR_NAME)
-        .join(COORD_DIR_NAME)
-        .join("head_revision");
-    if let Ok(raw) = fs::read_to_string(&override_path) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return None;
     }
-    if repo_root.join(".lore").exists() {
-        let repo_str = repo_root.to_string_lossy().to_string();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            // Avoid blocking a tokio worker with nested runtime calls when invoked from async server.
-            let _ = handle;
-        } else if let Ok(rt) = tokio::runtime::Runtime::new() {
-            if let Ok(ws) = rt.block_on(crate::reader::open(repo_str, 1)) {
-                return ws.head;
-            }
-        }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    rt.block_on(crate::lore_adapter::coord_bridge::resolve_head_revision(
+        repo_root,
+    ))
+    .ok()
+}
+
+pub fn head_unknown_warning(card_id: Option<&str>, actor_id: Option<&str>) -> CoordWarning {
+    CoordWarning {
+        code: CoordWarningCode::HeadUnknown,
+        severity: CoordWarningSeverity::Warning,
+        card_id: card_id.map(str::to_owned),
+        actor_id: actor_id.map(str::to_owned),
+        conflicting_owners: Vec::new(),
+        overlapping_paths: Vec::new(),
+        base_revision: None,
+        current_head_revision: None,
+        message: "HEAD_UNKNOWN: repository has no resolvable Lore HEAD revision".to_owned(),
     }
-    None
+}
+
+fn is_hex_prefix_match(prefix: &str, full: &str) -> bool {
+    prefix.len() >= 8 && prefix.chars().all(|c| c.is_ascii_hexdigit()) && full.starts_with(prefix)
 }
 
 fn revisions_match(base: &str, head: &str) -> bool {
     let b = base.trim().to_ascii_lowercase();
     let h = head.trim().to_ascii_lowercase();
-    if b.is_empty() || h.is_empty() {
-        return true;
+    if b.is_empty() || h.is_empty() || b.bytes().all(|c| c == b'0') || h.bytes().all(|c| c == b'0')
+    {
+        return false;
     }
-    b == h || h.starts_with(&b) || b.starts_with(&h)
+    b == h || is_hex_prefix_match(&b, &h) || is_hex_prefix_match(&h, &b)
 }
 
 fn short_rev(rev: &str) -> &str {
@@ -2488,23 +2591,28 @@ pub fn compute_coord_warnings(
         }
     }
 
-    if let Some(head) = current_head {
-        if !base_revision.trim().is_empty() && !revisions_match(base_revision, head) {
-            warnings.push(CoordWarning {
-                code: CoordWarningCode::StaleBase,
-                severity: CoordWarningSeverity::Warning,
-                card_id: card_id.map(str::to_owned),
-                actor_id: Some(actor_id.to_owned()),
-                conflicting_owners: Vec::new(),
-                overlapping_paths: Vec::new(),
-                base_revision: Some(base_revision.to_owned()),
-                current_head_revision: Some(head.to_owned()),
-                message: format!(
-                    "STALE_BASE: baseRevision {} differs from branch HEAD {}",
-                    short_rev(base_revision),
-                    short_rev(head)
-                ),
-            });
+    match current_head {
+        Some(head) => {
+            if !base_revision.trim().is_empty() && !revisions_match(base_revision, head) {
+                warnings.push(CoordWarning {
+                    code: CoordWarningCode::StaleBase,
+                    severity: CoordWarningSeverity::Warning,
+                    card_id: card_id.map(str::to_owned),
+                    actor_id: Some(actor_id.to_owned()),
+                    conflicting_owners: Vec::new(),
+                    overlapping_paths: Vec::new(),
+                    base_revision: Some(base_revision.to_owned()),
+                    current_head_revision: Some(head.to_owned()),
+                    message: format!(
+                        "STALE_BASE: baseRevision {} differs from branch HEAD {}",
+                        short_rev(base_revision),
+                        short_rev(head)
+                    ),
+                });
+            }
+        }
+        None => {
+            warnings.push(head_unknown_warning(card_id, Some(actor_id)));
         }
     }
 
@@ -2907,6 +3015,17 @@ pub fn post_message(
     token_id: Option<&str>,
     req: PostMessageRequest,
 ) -> Result<PostMessageResult, LoreCommandError> {
+    let head = resolve_branch_head_revision(repo_root);
+    post_message_with_head(repo_root, backend, token_id, req, head.as_deref())
+}
+
+pub fn post_message_with_head(
+    repo_root: &Path,
+    backend: &mut dyn CoordRemoteBackend,
+    token_id: Option<&str>,
+    req: PostMessageRequest,
+    current_head: Option<&str>,
+) -> Result<PostMessageResult, LoreCommandError> {
     let project_id = req
         .project_id
         .unwrap_or_else(|| DEFAULT_PROJECT_ID.to_owned());
@@ -2993,14 +3112,13 @@ pub fn post_message(
         }
     }
 
-    let current_head = resolve_branch_head_revision(repo_root);
     let warnings = compute_coord_warnings(
         repo_root,
         req.card_id.as_deref(),
         &req.actor_id,
         &claimed_paths,
         &req.base_revision,
-        current_head.as_deref(),
+        current_head,
     );
 
     let seq = next_seq_unlocked(repo_root)?;
@@ -3155,6 +3273,16 @@ pub fn catchup_for_actor(
     actor_id: &str,
     since_seq_override: Option<u64>,
 ) -> CatchupBundle {
+    let head = resolve_branch_head_revision(repo_root);
+    catchup_for_actor_with_head(repo_root, actor_id, since_seq_override, head.as_deref())
+}
+
+pub fn catchup_for_actor_with_head(
+    repo_root: &Path,
+    actor_id: &str,
+    since_seq_override: Option<u64>,
+    current_head: Option<&str>,
+) -> CatchupBundle {
     let cursor = get_or_default_cursor(repo_root, actor_id);
     let messages = load_messages(repo_root);
     let missed: Vec<CoordMessage> = match since_seq_override {
@@ -3185,10 +3313,13 @@ pub fn catchup_for_actor(
     for p in &pending_proposals {
         warnings.extend(p.warnings.clone());
     }
+    if current_head.is_none() {
+        warnings.push(head_unknown_warning(None, Some(actor_id)));
+    }
     CatchupBundle {
         project_id: DEFAULT_PROJECT_ID.to_owned(),
         actor_id: actor_id.to_owned(),
-        branch_head: resolve_branch_head_revision(repo_root),
+        branch_head: current_head.map(str::to_owned),
         cursor,
         missed_messages: missed,
         active_presence,
@@ -3203,6 +3334,17 @@ pub fn update_claim(
     backend: &mut dyn CoordRemoteBackend,
     token_id: Option<&str>,
     req: ClaimUpdateRequest,
+) -> Result<ClaimUpdateResult, LoreCommandError> {
+    let head = resolve_branch_head_revision(repo_root);
+    update_claim_with_head(repo_root, backend, token_id, req, head.as_deref())
+}
+
+pub fn update_claim_with_head(
+    repo_root: &Path,
+    backend: &mut dyn CoordRemoteBackend,
+    token_id: Option<&str>,
+    req: ClaimUpdateRequest,
+    current_head: Option<&str>,
 ) -> Result<ClaimUpdateResult, LoreCommandError> {
     let lock = lock_repo(repo_root);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -3248,14 +3390,13 @@ pub fn update_claim(
         Some(&req.card_id),
         &[("statusSummary", req.status_summary.as_str())],
     )?;
-    let current_head = resolve_branch_head_revision(repo_root);
     let warnings = compute_coord_warnings(
         repo_root,
         Some(&req.card_id),
         &safe_actor,
         &claimed_paths,
         &req.base_revision,
-        current_head.as_deref(),
+        current_head,
     );
     let now = now_epoch_secs();
     let ttl = req
@@ -3507,6 +3648,17 @@ pub fn propose_patch(
     token_id: Option<&str>,
     req: ProposePatchRequest,
 ) -> Result<ProposePatchResult, LoreCommandError> {
+    let head = resolve_branch_head_revision(repo_root);
+    propose_patch_with_head(repo_root, backend, token_id, req, head.as_deref())
+}
+
+pub fn propose_patch_with_head(
+    repo_root: &Path,
+    backend: &mut dyn CoordRemoteBackend,
+    token_id: Option<&str>,
+    req: ProposePatchRequest,
+    current_head: Option<&str>,
+) -> Result<ProposePatchResult, LoreCommandError> {
     if req.unified_diff.len() > MAX_DIFF_BYTES {
         return Err(LoreCommandError::new(
             "validation_failed",
@@ -3699,14 +3851,13 @@ pub fn propose_patch(
         touched.push(bin.path.clone());
     }
     let touched = normalize_coord_paths(&touched)?;
-    let current_head = resolve_branch_head_revision(repo_root);
     let warnings = compute_coord_warnings(
         repo_root,
         Some(&req.card_id),
         &req.actor_id,
         &touched,
         &req.base_revision,
-        current_head.as_deref(),
+        current_head,
     );
 
     let proposal_id = generate_id("prop");
@@ -4009,51 +4160,74 @@ fn file_stat_fingerprint(path: &Path) -> Option<(u64, u128, String)> {
     Some((meta.len(), mtime, sha256_hex(&bytes)))
 }
 
-/// Safely stages an approved PatchProposal with strict hash+base verification, TOCTOU
-/// and editor-lock/dirty-file blocking, pre-transaction backups, and all-or-nothing rollback.
-/// Never auto-commits, auto-merges, auto-pushes, or executes shell commands.
-pub fn stage_patch_proposal(
-    repo_root: &Path,
-    actor_id: &str,
-    token_id: Option<&str>,
-    proposal_id: &str,
-) -> Result<StageProposalResult, LoreCommandError> {
-    stage_patch_proposal_with_options(
-        repo_root,
-        token_id,
-        proposal_id,
-        StageProposalRequest {
-            actor_id: actor_id.to_owned(),
-            expected_checksum_sha256: None,
-            expected_base_revision: None,
-            fail_after_write_index: None,
-        },
-    )
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let na = a.trim().replace('\\', "/").to_ascii_lowercase();
+    let nb = b.trim().replace('\\', "/").to_ascii_lowercase();
+    let na = na.trim_matches('/');
+    let nb = nb.trim_matches('/');
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    na == nb || na.starts_with(&format!("{nb}/")) || nb.starts_with(&format!("{na}/"))
 }
 
-pub fn stage_patch_proposal_with_options(
+fn entry_matches_target(
+    entry: &crate::lore_adapter::coord_bridge::WorkspacePathStatus,
+    target: &str,
+) -> bool {
+    paths_overlap(&entry.path, target)
+        || entry
+            .from_path
+            .as_deref()
+            .is_some_and(|fp| paths_overlap(fp, target))
+}
+
+fn remove_empty_created_dirs(dirs: &[PathBuf]) {
+    let mut sorted = dirs.to_vec();
+    sorted.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for dir in sorted {
+        let _ = fs::remove_dir(&dir);
+    }
+}
+
+/// Safely stages an approved PatchProposal through authoritative `lore_adapter` APIs:
+/// - Fails closed with `409 head_revision_unavailable` on unmanaged/unborn/unreadable HEAD.
+/// - Fails closed with `409 patch_hash_or_base_mismatch` when base/hash drifts from HEAD.
+/// - Fails closed with `409 workspace_dirty_or_staged` if any target path is dirty, pre-staged,
+///   conflicted, locked by another owner, or differs from HEAD bytes.
+/// - Executes real `lore_stage` per file, refreshes caches, and verifies `flagStaged == true`
+///   for every path before returning `staged: true`.
+/// - On any failure, unstages batch paths via real `lore_unstage`, restores exact pre-tx disk
+///   bytes, refreshes caches, and re-queries Lore status to verify `flagStaged == false`
+///   (`rollbackVerified: true` vs hard error `stage_rollback_unverified` with `rollbackVerified: false`).
+/// Never auto-commits, auto-merges, auto-pushes, or executes shell commands.
+pub async fn stage_patch_proposal_async(
     repo_root: &Path,
     token_id: Option<&str>,
     proposal_id: &str,
     req: StageProposalRequest,
-) -> Result<StageProposalResult, LoreCommandError> {
-    let actor_id = req.actor_id.as_str();
-    let lock = lock_repo(repo_root);
-    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+) -> Result<StageProposalResult, StageProposalError> {
+    use crate::lore_adapter::coord_bridge;
+
+    let actor_id = req.actor_id.clone();
+    let repo_async_lock = lock_repo_async(repo_root);
+    let _repo_guard = repo_async_lock.lock().await;
+    let _writer_guard = coord_bridge::lock_workspace_writer(repo_root).await;
+
     let safe_id = sanitize_id_segment(proposal_id)?;
     let prop_path = coord_dir(repo_root, true)?
         .join("proposals")
         .join(format!("{safe_id}.json"));
     let raw = fs::read_to_string(&prop_path).map_err(|_| {
-        LoreCommandError::new("not_found", format!("Proposal '{safe_id}' not found"))
+        StageProposalError::simple("not_found", format!("Proposal '{safe_id}' not found"))
     })?;
     let mut proposal: PatchProposal = serde_json::from_str(&raw).map_err(|e| {
-        LoreCommandError::new("coord_io_failed", format!("Corrupt proposal JSON: {e}"))
+        StageProposalError::simple("coord_io_failed", format!("Corrupt proposal JSON: {e}"))
     })?;
 
     // 1. Strict approved_for_handoff gate.
     if proposal.review_state != ProposalReviewState::ApprovedForHandoff {
-        return Err(LoreCommandError::new(
+        return Err(StageProposalError::simple(
             "proposal_not_approved",
             format!(
                 "Proposal '{safe_id}' is {:?}; staging requires 'approved_for_handoff'",
@@ -4062,14 +4236,14 @@ pub fn stage_patch_proposal_with_options(
         ));
     }
 
-    // 2. Cryptographic checksum + base revision gate.
+    // 2. Cryptographic checksum + caller-supplied hash/base gate.
     let expected_checksum = compute_proposal_checksum(
         &proposal.base_revision,
         &proposal.unified_diff,
         &proposal.binary_manifest,
     );
     if !expected_checksum.eq_ignore_ascii_case(&proposal.checksum_sha256) {
-        return Err(LoreCommandError::new(
+        return Err(StageProposalError::simple(
             "patch_hash_or_base_mismatch",
             "Stored proposal checksum does not match recomputed diff + manifest hash",
         ));
@@ -4080,7 +4254,7 @@ pub fn stage_patch_proposal_with_options(
                 .trim()
                 .eq_ignore_ascii_case(&proposal.checksum_sha256)
         {
-            return Err(LoreCommandError::new(
+            return Err(StageProposalError::simple(
                 "patch_hash_or_base_mismatch",
                 "Expected checksumSha256 does not match approved proposal checksum",
             ));
@@ -4089,274 +4263,582 @@ pub fn stage_patch_proposal_with_options(
     if let Some(caller_base) = req.expected_base_revision.as_deref() {
         if !caller_base.trim().is_empty() && !revisions_match(caller_base, &proposal.base_revision)
         {
-            return Err(LoreCommandError::new(
+            return Err(StageProposalError::simple(
                 "patch_hash_or_base_mismatch",
                 "Expected baseRevision does not match approved proposal baseRevision",
             ));
         }
     }
-    let current_head = resolve_branch_head_revision(repo_root);
-    if let Some(head) = current_head.as_deref() {
-        if !proposal.base_revision.trim().is_empty()
-            && !revisions_match(&proposal.base_revision, head)
-        {
-            return Err(LoreCommandError::new(
-                "patch_hash_or_base_mismatch",
-                format!(
-                    "Proposal baseRevision '{}' does not match branch HEAD '{}'",
-                    short_rev(&proposal.base_revision),
-                    short_rev(head)
-                ),
-            ));
-        }
-    }
 
+    // 3. Parse unified diff into canonical repo-relative target paths.
     let patches = parse_unified_diff(&proposal.unified_diff)?;
     if patches.is_empty() {
-        return Err(LoreCommandError::new(
+        return Err(StageProposalError::simple(
             "validation_failed",
             "Proposal unified diff contains no file patches",
         ));
     }
+    let all_target_paths: Vec<String> = patches.iter().map(|p| p.path.clone()).collect();
+    for rel in &all_target_paths {
+        ensure_not_symlink(&repo_root.join(rel))?;
+    }
 
-    let tx_id = format!("{}_{}", now_epoch_millis(), safe_id);
-    let backup_dir = coord_dir(repo_root, true)?.join("backups").join(&tx_id);
-    fs::create_dir_all(&backup_dir)
-        .map_err(|e| LoreCommandError::new("coord_io_failed", format!("create backup dir: {e}")))?;
+    // Keep .boards/coord out of Lore working-tree status via instance-only .lore/ignore.
+    coord_bridge::ensure_coord_instance_ignored(repo_root).await;
 
-    let dirty_marker_path = coord_dir(repo_root, true)?.join("dirty_files.json");
-    let explicit_dirty: HashSet<String> = fs::read_to_string(&dirty_marker_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-        .map(|list| {
-            list.into_iter()
-                .map(|p| p.replace('\\', "/").to_ascii_lowercase())
-                .collect()
-        })
-        .unwrap_or_default();
+    // 4. Authoritative fail-closed Lore HEAD lookup.
+    let resolved_head = coord_bridge::resolve_head_revision(repo_root)
+        .await
+        .map_err(|e| StageProposalError::simple("head_revision_unavailable", e.message))?;
 
-    struct PlannedWrite {
+    // 5. Strict baseRevision == resolved HEAD gate (empty or zero baseRevision fails closed).
+    if proposal.base_revision.trim().is_empty()
+        || !revisions_match(&proposal.base_revision, &resolved_head)
+    {
+        return Err(StageProposalError {
+            code: "patch_hash_or_base_mismatch",
+            message: format!(
+                "Proposal baseRevision '{}' does not match branch HEAD '{}'",
+                short_rev(&proposal.base_revision),
+                short_rev(&resolved_head)
+            ),
+            rollback_verified: None,
+            unverified_paths: Vec::new(),
+            blocking_paths: Vec::new(),
+            resolved_head_revision: Some(resolved_head),
+        });
+    }
+    if let Some(caller_base) = req.expected_base_revision.as_deref() {
+        if !caller_base.trim().is_empty() && !revisions_match(caller_base, &resolved_head) {
+            return Err(StageProposalError {
+                code: "patch_hash_or_base_mismatch",
+                message: format!(
+                    "Expected baseRevision '{}' does not match branch HEAD '{}'",
+                    short_rev(caller_base),
+                    short_rev(&resolved_head)
+                ),
+                rollback_verified: None,
+                unverified_paths: Vec::new(),
+                blocking_paths: Vec::new(),
+                resolved_head_revision: Some(resolved_head),
+            });
+        }
+    }
+
+    // 6. Authoritative Lore pre-flight workspace status, conflict, lock & HEAD-tree bytes check.
+    let preflight = coord_bridge::inspect_workspace(
+        repo_root,
+        &all_target_paths,
+        Some(&resolved_head),
+        &actor_id,
+    )
+    .await
+    .map_err(|e| StageProposalError::simple("head_revision_unavailable", e.message))?;
+
+    let mut blocking_reasons = Vec::new();
+    let mut blocking_paths = Vec::new();
+    if preflight.has_active_conflict_session {
+        blocking_reasons.push("active Lore conflict session".to_owned());
+    }
+    for entry in &preflight.file_entries {
+        if all_target_paths
+            .iter()
+            .any(|target| entry_matches_target(entry, target))
+        {
+            let kind = if entry.flag_conflict {
+                "conflicted"
+            } else if entry.flag_staged {
+                "already staged"
+            } else {
+                "dirty/untracked"
+            };
+            blocking_reasons.push(format!("{} ({kind}: {})", entry.path, entry.action));
+            if !blocking_paths.contains(&entry.path) {
+                blocking_paths.push(entry.path.clone());
+            }
+        }
+    }
+    for (locked_path, owner) in &preflight.locked_by_others {
+        blocking_reasons.push(format!("{locked_path} (locked by {owner})"));
+        if !blocking_paths.contains(locked_path) {
+            blocking_paths.push(locked_path.clone());
+        }
+    }
+    for patch in &patches {
+        let abs = repo_root.join(&patch.path);
+        ensure_not_symlink(&abs)?;
+        if let Some(lock_file) = has_editor_swap_or_lock(&abs) {
+            blocking_reasons.push(format!("{} (editor lock/swap: {lock_file})", patch.path));
+            if !blocking_paths.contains(&patch.path) {
+                blocking_paths.push(patch.path.clone());
+            }
+            continue;
+        }
+        let base_bytes = preflight.base_revision_files.get(&patch.path);
+        if patch.is_new_file {
+            if base_bytes.is_some() || abs.exists() {
+                blocking_reasons.push(format!(
+                    "{} (new file already exists in HEAD or working tree)",
+                    patch.path
+                ));
+                if !blocking_paths.contains(&patch.path) {
+                    blocking_paths.push(patch.path.clone());
+                }
+            }
+        } else {
+            let Some(expected_bytes) = base_bytes else {
+                blocking_reasons.push(format!(
+                    "{} (missing in resolved HEAD {})",
+                    patch.path,
+                    short_rev(&resolved_head)
+                ));
+                if !blocking_paths.contains(&patch.path) {
+                    blocking_paths.push(patch.path.clone());
+                }
+                continue;
+            };
+            if !abs.exists() {
+                blocking_reasons.push(format!(
+                    "{} (missing in working tree; differs from HEAD)",
+                    patch.path
+                ));
+                if !blocking_paths.contains(&patch.path) {
+                    blocking_paths.push(patch.path.clone());
+                }
+                continue;
+            }
+            let disk_bytes = fs::read(&abs).map_err(|e| {
+                StageProposalError::simple(
+                    "workspace_dirty_or_staged",
+                    format!("Failed to read {}: {e}", abs.display()),
+                )
+            })?;
+            if disk_bytes != *expected_bytes {
+                blocking_reasons.push(format!(
+                    "{} (working-tree bytes differ from resolved HEAD {})",
+                    patch.path,
+                    short_rev(&resolved_head)
+                ));
+                if !blocking_paths.contains(&patch.path) {
+                    blocking_paths.push(patch.path.clone());
+                }
+            }
+        }
+    }
+
+    if !blocking_reasons.is_empty() {
+        let _ = append_audit_event(
+            repo_root,
+            &actor_id,
+            None,
+            token_id,
+            "proposal.stage_blocked_dirty_or_staged",
+            Some(&proposal.card_id),
+            Some(&safe_id),
+            &format!("Blocked pre-flight: {}", blocking_reasons.join("; ")),
+            &proposal.checksum_sha256,
+        );
+        return Err(StageProposalError {
+            code: "workspace_dirty_or_staged",
+            message: format!("Refused to stage patch: {}", blocking_reasons.join("; ")),
+            rollback_verified: None,
+            unverified_paths: Vec::new(),
+            blocking_paths,
+            resolved_head_revision: Some(resolved_head),
+        });
+    }
+
+    // 7. Apply hunks in memory & validate every non-deleted file before touching disk.
+    struct PlannedOp {
         rel_path: String,
         abs_path: PathBuf,
+        is_delete: bool,
         original_bytes: Option<Vec<u8>>,
         original_fingerprint: Option<(u64, u128, String)>,
         updated_content: String,
     }
 
-    let mut dirty_paths = Vec::new();
-    let mut lock_hits = Vec::new();
-    let mut planned_writes: Vec<PlannedWrite> = Vec::new();
-    let mut backed_up_files = Vec::new();
-
+    let mut planned_ops = Vec::with_capacity(patches.len());
     for patch in &patches {
         let abs = repo_root.join(&patch.path);
-        ensure_not_symlink(&abs)?;
-        if let Some(lock_file) = has_editor_swap_or_lock(&abs) {
-            lock_hits.push(lock_file);
-            dirty_paths.push(patch.path.clone());
-            continue;
-        }
-        let (original_bytes, original_text, original_fingerprint) = if abs.exists() {
-            let bytes = fs::read(&abs).map_err(|e| {
-                LoreCommandError::new(
-                    "coord_io_failed",
-                    format!("Failed to read workspace file {}: {e}", abs.display()),
-                )
-            })?;
+        let (original_bytes, original_text, original_fp) = if patch.is_new_file {
+            (None, None, None)
+        } else {
+            let bytes = preflight
+                .base_revision_files
+                .get(&patch.path)
+                .cloned()
+                .expect("checked above");
             let text = String::from_utf8(bytes.clone()).map_err(|_| {
-                LoreCommandError::new(
+                StageProposalError::simple(
                     "validation_failed",
                     format!("Target file '{}' is not valid UTF-8", patch.path),
                 )
             })?;
-            let backup_file = backup_dir.join(&patch.path);
-            if let Some(parent) = backup_file.parent() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    LoreCommandError::new("coord_io_failed", format!("backup mkdir: {e}"))
-                })?;
-            }
-            write_resolved_file_atomically(&backup_file, &bytes).map_err(|e| {
-                LoreCommandError::new("coord_io_failed", format!("backup write: {e}"))
-            })?;
-            backed_up_files.push(patch.path.clone());
             (Some(bytes), Some(text), file_stat_fingerprint(&abs))
-        } else {
-            (None, None, None)
         };
-
-        if explicit_dirty.contains(&patch.path.to_ascii_lowercase()) {
-            dirty_paths.push(patch.path.clone());
-            continue;
-        }
-
-        match apply_file_patch(original_text.as_deref(), patch) {
-            Ok(updated) => {
-                let validation = validate_merged_file(&patch.path, &updated);
-                if !validation.valid {
-                    let first_err = validation
-                        .errors
-                        .first()
-                        .map(|e| format!("line {}: {}", e.line, e.message))
-                        .unwrap_or_else(|| "unknown validation error".to_owned());
-                    return Err(LoreCommandError::new(
-                        "validation_failed",
-                        format!("Refused to stage '{}': {first_err}", patch.path),
-                    ));
-                }
-                planned_writes.push(PlannedWrite {
-                    rel_path: patch.path.clone(),
-                    abs_path: abs,
-                    original_bytes,
-                    original_fingerprint,
-                    updated_content: updated,
-                });
-            }
-            Err(_) => {
-                dirty_paths.push(patch.path.clone());
+        let updated = apply_file_patch(original_text.as_deref(), patch)
+            .map_err(|msg| StageProposalError::simple("validation_failed", msg))?;
+        if !patch.is_delete_file {
+            let validation = validate_merged_file(&patch.path, &updated);
+            if !validation.valid {
+                let first_err = validation
+                    .errors
+                    .first()
+                    .map(|e| format!("line {}: {}", e.line, e.message))
+                    .unwrap_or_else(|| "unknown validation error".to_owned());
+                return Err(StageProposalError::simple(
+                    "validation_failed",
+                    format!("Refused to stage '{}': {first_err}", patch.path),
+                ));
             }
         }
+        planned_ops.push(PlannedOp {
+            rel_path: patch.path.clone(),
+            abs_path: abs,
+            is_delete: patch.is_delete_file,
+            original_bytes,
+            original_fingerprint: original_fp,
+            updated_content: updated,
+        });
     }
 
+    // 8. Persist pre-transaction backup & Lore status snapshot.
+    let tx_id = format!("{}_{}", now_epoch_millis(), safe_id);
+    let backup_dir = coord_dir(repo_root, true)?.join("backups").join(&tx_id);
+    fs::create_dir_all(&backup_dir).map_err(|e| {
+        StageProposalError::simple("coord_io_failed", format!("create backup dir: {e}"))
+    })?;
+    let mut pre_tx_files_manifest = Vec::new();
+    for op in &planned_ops {
+        if let Some(orig) = &op.original_bytes {
+            let backup_file = backup_dir.join(&op.rel_path);
+            if let Some(parent) = backup_file.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    StageProposalError::simple("coord_io_failed", format!("backup mkdir: {e}"))
+                })?;
+            }
+            write_resolved_file_atomically(&backup_file, orig).map_err(|e| {
+                StageProposalError::simple("coord_io_failed", format!("backup write: {e}"))
+            })?;
+            pre_tx_files_manifest.push(serde_json::json!({
+                "path": op.rel_path,
+                "existed": true,
+                "sha256": sha256_hex(orig),
+                "bytes": orig.len(),
+            }));
+        } else {
+            pre_tx_files_manifest.push(serde_json::json!({
+                "path": op.rel_path,
+                "existed": false,
+            }));
+        }
+    }
+    let pre_tx_staged_revision = preflight.staged_revision.clone();
     let manifest = serde_json::json!({
         "txId": tx_id,
         "proposalId": proposal.proposal_id,
-        "backedUpFiles": backed_up_files,
-        "dirtyPaths": dirty_paths,
-        "lockHits": lock_hits,
+        "resolvedHeadRevision": resolved_head,
+        "preTxStagedRevision": pre_tx_staged_revision,
+        "preTxFileEntries": preflight.file_entries.iter().map(|e| serde_json::json!({
+            "path": e.path,
+            "action": e.action,
+            "flagStaged": e.flag_staged,
+            "flagConflict": e.flag_conflict,
+        })).collect::<Vec<_>>(),
+        "files": pre_tx_files_manifest,
         "createdAtUtc": format_utc_iso(now_epoch_secs()),
     });
     let _ = write_json_atomic(&backup_dir.join("tx-manifest.json"), &manifest);
 
-    let warnings = compute_coord_warnings(
-        repo_root,
-        Some(&proposal.card_id),
-        actor_id,
-        &patches.iter().map(|p| p.path.clone()).collect::<Vec<_>>(),
-        &proposal.base_revision,
-        current_head.as_deref(),
-    );
-
-    if !dirty_paths.is_empty() {
-        let exported = coord_dir(repo_root, true)?
-            .join("staged-patches")
-            .join(format!("{safe_id}.patch"));
-        write_resolved_file_atomically(&exported, proposal.unified_diff.as_bytes())
-            .map_err(|e| LoreCommandError::new("coord_io_failed", format!("export patch: {e}")))?;
-        let _ = append_audit_unlocked(
-            repo_root,
-            actor_id,
-            None,
-            token_id,
-            "proposal.stage_preserved_dirty",
-            Some(&proposal.card_id),
-            Some(&safe_id),
-            &format!(
-                "Preserved dirty/locked file(s) untouched: {}; exported patch",
-                dirty_paths.join(", ")
-            ),
-            &proposal.checksum_sha256,
-        );
-        return Ok(StageProposalResult {
-            proposal_id: safe_id,
-            staged: false,
-            dirty_preserved: true,
-            staged_paths: Vec::new(),
-            dirty_paths,
-            backup_dir: backup_dir.to_string_lossy().to_string(),
-            exported_patch_path: Some(exported.to_string_lossy().to_string()),
-            warnings,
-        });
-    }
-
-    // 3. TOCTOU re-check immediately before committing the first workspace byte.
-    for item in &planned_writes {
-        let now_fp = file_stat_fingerprint(&item.abs_path);
-        if now_fp != item.original_fingerprint {
-            return Err(LoreCommandError::new(
-                "toctou_workspace_modified",
-                format!(
-                    "Workspace file '{}' changed during preflight; staging aborted before writes",
-                    item.rel_path
+    // 9. TOCTOU re-check immediately before committing the first workspace byte.
+    for op in &planned_ops {
+        if op.original_bytes.is_some() {
+            if file_stat_fingerprint(&op.abs_path) != op.original_fingerprint {
+                return Err(StageProposalError {
+                    code: "toctou_workspace_modified",
+                    message: format!(
+                        "Workspace file '{}' changed during preflight; staging aborted before writes",
+                        op.rel_path
+                    ),
+                    rollback_verified: None,
+                    unverified_paths: Vec::new(),
+                    blocking_paths: vec![op.rel_path.clone()],
+                    resolved_head_revision: Some(resolved_head),
+                });
+            }
+        } else if op.abs_path.exists() {
+            return Err(StageProposalError {
+                code: "toctou_workspace_modified",
+                message: format!(
+                    "New file '{}' appeared during preflight; staging aborted before writes",
+                    op.rel_path
                 ),
-            ));
+                rollback_verified: None,
+                unverified_paths: Vec::new(),
+                blocking_paths: vec![op.rel_path.clone()],
+                resolved_head_revision: Some(resolved_head),
+            });
         }
     }
 
-    // 4. All-or-nothing transactional write with automatic full rollback on any failure.
-    let mut written_existing: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    let mut created_new: Vec<PathBuf> = Vec::new();
-    let mut staged_paths = Vec::new();
+    // 10. Transactional apply + real `lore_stage` per path + post-stage verification.
+    struct TouchedDisk {
+        rel_path: String,
+        abs_path: PathBuf,
+        original_bytes: Option<Vec<u8>>,
+        created_dirs: Vec<PathBuf>,
+    }
+
+    let mut disk_touched: Vec<TouchedDisk> = Vec::new();
+    let mut lore_staged_paths: Vec<String> = Vec::new();
     let mut tx_err: Option<String> = None;
 
-    for (idx, item) in planned_writes.into_iter().enumerate() {
-        if let Some(parent) = item.abs_path.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                tx_err = Some(format!("create parent dir for {}: {e}", item.rel_path));
+    for (idx, op) in planned_ops.iter().enumerate() {
+        let mut created_dirs = Vec::new();
+        if op.is_delete {
+            if let Err(e) = fs::remove_file(&op.abs_path) {
+                tx_err = Some(format!("delete failed for {}: {e}", op.rel_path));
                 break;
             }
-        }
-        match write_resolved_file_atomically(&item.abs_path, item.updated_content.as_bytes()) {
-            Ok(()) => {
-                if let Some(orig) = item.original_bytes {
-                    written_existing.push((item.abs_path, orig));
-                } else {
-                    created_new.push(item.abs_path);
+        } else {
+            if let Some(parent) = op.abs_path.parent() {
+                let mut missing = Vec::new();
+                let mut cur = parent;
+                while !cur.exists() && cur.starts_with(repo_root) && cur != repo_root {
+                    missing.push(cur.to_path_buf());
+                    let Some(p) = cur.parent() else {
+                        break;
+                    };
+                    cur = p;
                 }
-                staged_paths.push(item.rel_path);
+                if let Err(e) = fs::create_dir_all(parent) {
+                    tx_err = Some(format!("create parent dir for {}: {e}", op.rel_path));
+                    break;
+                }
+                created_dirs = missing;
             }
-            Err(e) => {
-                tx_err = Some(format!("write failed for {}: {e}", item.rel_path));
+            if let Err(e) =
+                write_resolved_file_atomically(&op.abs_path, op.updated_content.as_bytes())
+            {
+                tx_err = Some(format!("write failed for {}: {e}", op.rel_path));
                 break;
             }
         }
+        disk_touched.push(TouchedDisk {
+            rel_path: op.rel_path.clone(),
+            abs_path: op.abs_path.clone(),
+            original_bytes: op.original_bytes.clone(),
+            created_dirs,
+        });
+
+        match coord_bridge::stage_single_path(repo_root, &op.rel_path).await {
+            Ok(()) => lore_staged_paths.push(op.rel_path.clone()),
+            Err(e) => {
+                tx_err = Some(format!(
+                    "Lore stage failed for {}: {}",
+                    op.rel_path, e.message
+                ));
+                break;
+            }
+        }
+
         if req.fail_after_write_index == Some(idx) {
             tx_err = Some(format!(
-                "Simulated mid-transaction failure after file index {idx}"
+                "Simulated mid-transaction failure after staging index {idx} ({})",
+                op.rel_path
             ));
             break;
         }
     }
 
-    if let Some(reason) = tx_err {
-        for (path, orig_bytes) in written_existing.into_iter().rev() {
-            let _ = write_resolved_file_atomically(&path, &orig_bytes);
+    let mut verified_staged_paths = Vec::new();
+    if tx_err.is_none() {
+        coord_bridge::refresh_workspace_caches(repo_root).await;
+        match coord_bridge::inspect_workspace(repo_root, &all_target_paths, None, &actor_id).await {
+            Ok(after) => {
+                let mut unverified = Vec::new();
+                for target in &all_target_paths {
+                    let has_staged = after.file_entries.iter().any(|entry| {
+                        entry_matches_target(entry, target)
+                            && entry.flag_staged
+                            && !entry.flag_conflict
+                    });
+                    let has_unstaged = after
+                        .file_entries
+                        .iter()
+                        .any(|entry| entry_matches_target(entry, target) && !entry.flag_staged);
+                    if has_staged && !has_unstaged {
+                        verified_staged_paths.push(target.clone());
+                    } else {
+                        unverified.push(target.clone());
+                    }
+                }
+                if !unverified.is_empty() {
+                    tx_err = Some(format!(
+                        "Post-stage Lore verification failed (flagStaged != true or unstaged diff remains): {}",
+                        unverified.join(", ")
+                    ));
+                }
+            }
+            Err(e) => {
+                tx_err = Some(format!(
+                    "Post-stage Lore status verification failed: {}",
+                    e.message
+                ));
+            }
         }
-        for path in created_new.into_iter().rev() {
-            let _ = fs::remove_file(&path);
-        }
-        let _ = append_audit_unlocked(
-            repo_root,
-            actor_id,
-            None,
-            token_id,
-            "proposal.stage_rolled_back",
-            Some(&proposal.card_id),
-            Some(&safe_id),
-            &format!("Transaction {tx_id} rolled back cleanly: {reason}"),
-            &proposal.checksum_sha256,
-        );
-        return Err(LoreCommandError::new(
-            "stage_transaction_rolled_back",
-            format!("Patch staging rolled back with zero partial edits: {reason}"),
-        ));
     }
 
+    // 11. Verified rollback: real Lore unstage + exact disk restore + post-rollback verification.
+    if let Some(reason) = tx_err {
+        let mut rollback_issues = Vec::new();
+        let reset_anchor = pre_tx_staged_revision.is_none();
+        if !lore_staged_paths.is_empty() {
+            if let Err(e) = coord_bridge::unstage_paths(repo_root, &lore_staged_paths, false).await
+            {
+                rollback_issues.push(format!("unstage error: {}", e.message));
+            }
+        }
+        for touched in disk_touched.into_iter().rev() {
+            match touched.original_bytes {
+                Some(orig) => {
+                    if let Some(parent) = touched.abs_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if let Err(e) = write_resolved_file_atomically(&touched.abs_path, &orig) {
+                        rollback_issues.push(format!("restore {} error: {e}", touched.rel_path));
+                    }
+                }
+                None => {
+                    if touched.abs_path.exists() {
+                        if let Err(e) = fs::remove_file(&touched.abs_path) {
+                            rollback_issues.push(format!("remove {} error: {e}", touched.rel_path));
+                        }
+                    }
+                    remove_empty_created_dirs(&touched.created_dirs);
+                }
+            }
+        }
+        if reset_anchor {
+            if let Err(e) = coord_bridge::unstage_paths(repo_root, &[], true).await {
+                rollback_issues.push(format!("anchor reset error: {}", e.message));
+            }
+        }
+        coord_bridge::refresh_workspace_caches(repo_root).await;
+
+        let mut unverified_paths = Vec::new();
+        for op in &planned_ops {
+            match &op.original_bytes {
+                Some(orig) => {
+                    if fs::read(&op.abs_path).ok().as_ref() != Some(orig) {
+                        unverified_paths.push(format!("{} (disk mismatch)", op.rel_path));
+                    }
+                }
+                None => {
+                    if op.abs_path.exists() {
+                        unverified_paths.push(format!("{} (new file still exists)", op.rel_path));
+                    }
+                }
+            }
+        }
+        match coord_bridge::inspect_workspace(repo_root, &all_target_paths, None, &actor_id).await {
+            Ok(after_rb) => {
+                for entry in &after_rb.file_entries {
+                    if all_target_paths
+                        .iter()
+                        .any(|target| entry_matches_target(entry, target))
+                    {
+                        unverified_paths.push(format!(
+                            "{} (Lore flagStaged={}, action={})",
+                            entry.path, entry.flag_staged, entry.action
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                rollback_issues.push(format!("post-rollback status error: {}", e.message));
+            }
+        }
+
+        let rollback_verified = rollback_issues.is_empty() && unverified_paths.is_empty();
+        if rollback_verified {
+            let _ = append_audit_event(
+                repo_root,
+                &actor_id,
+                None,
+                token_id,
+                "proposal.stage_rolled_back",
+                Some(&proposal.card_id),
+                Some(&safe_id),
+                &format!("Transaction {tx_id} rolled back and verified clean: {reason}"),
+                &proposal.checksum_sha256,
+            );
+            return Err(StageProposalError {
+                code: "stage_transaction_rolled_back",
+                message: format!("Patch staging rolled back and verified clean: {reason}"),
+                rollback_verified: Some(true),
+                unverified_paths: Vec::new(),
+                blocking_paths: Vec::new(),
+                resolved_head_revision: Some(resolved_head),
+            });
+        }
+
+        let detail = if !rollback_issues.is_empty() {
+            format!(
+                "{}; {}",
+                rollback_issues.join("; "),
+                unverified_paths.join("; ")
+            )
+        } else {
+            unverified_paths.join("; ")
+        };
+        let _ = append_audit_event(
+            repo_root,
+            &actor_id,
+            None,
+            token_id,
+            "proposal.stage_rollback_unverified",
+            Some(&proposal.card_id),
+            Some(&safe_id),
+            &format!("Rollback UNVERIFIED for tx {tx_id}: {reason}; {detail}"),
+            &proposal.checksum_sha256,
+        );
+        return Err(StageProposalError {
+            code: "stage_rollback_unverified",
+            message: format!("Patch rollback could not be fully verified: {reason}; {detail}"),
+            rollback_verified: Some(false),
+            unverified_paths,
+            blocking_paths: Vec::new(),
+            resolved_head_revision: Some(resolved_head),
+        });
+    }
+
+    let warnings = compute_coord_warnings(
+        repo_root,
+        Some(&proposal.card_id),
+        &actor_id,
+        &all_target_paths,
+        &proposal.base_revision,
+        Some(&resolved_head),
+    );
     let now_secs = now_epoch_secs();
     proposal.closed_at_utc = Some(format_utc_iso(now_secs));
     proposal.closed_at_epoch_secs = Some(now_secs);
     let _ = write_json_atomic(&prop_path, &proposal);
 
-    let _ = append_audit_unlocked(
+    let _ = append_audit_event(
         repo_root,
-        actor_id,
+        &actor_id,
         None,
         token_id,
         "proposal.staged_safely",
         Some(&proposal.card_id),
         Some(&safe_id),
         &format!(
-            "Safely staged {} file(s) with backup tx {tx_id} (no auto-commit/merge/push)",
-            staged_paths.len()
+            "Staged and Lore-verified {} file(s) at HEAD {} with backup tx {tx_id} (no auto-commit/merge/push)",
+            verified_staged_paths.len(),
+            short_rev(&resolved_head)
         ),
         &proposal.checksum_sha256,
     );
@@ -4365,7 +4847,9 @@ pub fn stage_patch_proposal_with_options(
         proposal_id: safe_id,
         staged: true,
         dirty_preserved: false,
-        staged_paths,
+        resolved_head_revision: resolved_head,
+        staged_paths: verified_staged_paths.clone(),
+        verified_staged_paths,
         dirty_paths: Vec::new(),
         backup_dir: backup_dir.to_string_lossy().to_string(),
         exported_patch_path: None,
@@ -4429,6 +4913,27 @@ pub fn decide_relay_item(
     decided_by: &str,
     notes: &str,
 ) -> Result<RelayQueueItem, LoreCommandError> {
+    let head = resolve_branch_head_revision(repo_root);
+    decide_relay_item_with_head(
+        repo_root,
+        backend,
+        relay_id,
+        approve,
+        decided_by,
+        notes,
+        head.as_deref(),
+    )
+}
+
+pub fn decide_relay_item_with_head(
+    repo_root: &Path,
+    backend: &mut dyn CoordRemoteBackend,
+    relay_id: &str,
+    approve: bool,
+    decided_by: &str,
+    notes: &str,
+    current_head: Option<&str>,
+) -> Result<RelayQueueItem, LoreCommandError> {
     let safe_id = sanitize_id_segment(relay_id)?;
     let path = coord_dir(repo_root, true)?
         .join("relay-queue")
@@ -4482,7 +4987,7 @@ pub fn decide_relay_item(
             audit_hash: audit.entry_hash,
         };
         if let Some(msg) = item.message.clone() {
-            let posted = post_message(
+            let posted = post_message_with_head(
                 repo_root,
                 backend,
                 None,
@@ -4506,6 +5011,7 @@ pub fn decide_relay_item(
                     claimed_uassets: Vec::new(),
                     evidence: msg.evidence,
                 },
+                current_head,
             )?;
             item.message = Some(posted.message);
         } else if let Some(prop) = item.proposal.clone() {
@@ -4540,7 +5046,7 @@ pub fn decide_relay_item(
                     sha256: Some(t.sha256),
                 })
                 .collect();
-            let submitted = propose_patch(
+            let submitted = propose_patch_with_head(
                 repo_root,
                 backend,
                 None,
@@ -4561,6 +5067,7 @@ pub fn decide_relay_item(
                     test_evidence: tests,
                     screenshots,
                 },
+                current_head,
             )?;
             item.proposal = Some(submitted.proposal);
             item.message = Some(submitted.message);
@@ -4811,6 +5318,20 @@ pub fn sync_coord(
 }
 
 pub fn build_snapshot(repo_root: &Path, config_dir: Option<&Path>) -> CoordSnapshot {
+    let head = resolve_branch_head_revision(repo_root);
+    build_snapshot_with_head(repo_root, config_dir, head.as_deref())
+}
+
+pub async fn build_snapshot_async(repo_root: &Path, config_dir: Option<&Path>) -> CoordSnapshot {
+    let head = resolve_head_revision_async(repo_root).await.ok();
+    build_snapshot_with_head(repo_root, config_dir, head.as_deref())
+}
+
+pub fn build_snapshot_with_head(
+    repo_root: &Path,
+    config_dir: Option<&Path>,
+    branch_head: Option<&str>,
+) -> CoordSnapshot {
     let messages = load_messages(repo_root);
     let proposals = load_proposals(repo_root);
     let presence = load_presence_list(repo_root);
@@ -4825,6 +5346,9 @@ pub fn build_snapshot(repo_root: &Path, config_dir: Option<&Path>) -> CoordSnaps
     for p in &proposals {
         warnings.extend(p.warnings.clone());
     }
+    if branch_head.is_none() {
+        warnings.push(head_unknown_warning(None, None));
+    }
     let cfg = config_dir
         .map(Path::to_path_buf)
         .or_else(|| resolve_config_dir(None).ok());
@@ -4838,7 +5362,7 @@ pub fn build_snapshot(repo_root: &Path, config_dir: Option<&Path>) -> CoordSnaps
     };
     CoordSnapshot {
         project_id: DEFAULT_PROJECT_ID.to_owned(),
-        branch_head: resolve_branch_head_revision(repo_root),
+        branch_head: branch_head.map(str::to_owned),
         messages,
         proposals,
         presence,
@@ -4914,14 +5438,34 @@ mod tests {
         assert!(!err.message.contains("supersecretvalue1234567890"));
     }
 
-    #[test]
-    fn claim_overlap_and_stale_base_warnings_plus_dirty_file_preservation() {
-        let repo = temp_dir_on_d("conflict");
-        fs::create_dir_all(repo.path().join(".lore")).unwrap();
-        let src_dir = repo.path().join("Source/ProjectKodiak/Vehicle");
+    #[tokio::test]
+    async fn managed_repo_authoritative_head_and_stale_base_detection() {
+        use crate::lore_adapter::coord_bridge;
+
+        let base_dir = temp_dir_on_d("auth-head");
+        let repo_str =
+            coord_bridge::test_init_offline_repo(base_dir.path(), "kodiak-auth-head", "shawn")
+                .await;
+        let repo_root = PathBuf::from(&repo_str);
+        let src_dir = repo_root.join("Source/ProjectKodiak/Vehicle");
         fs::create_dir_all(&src_dir).unwrap();
         let target = src_dir.join("KodiakHitchComponent.cpp");
         fs::write(&target, "void TickHitch()\n{\n    float Damp = 1.0f;\n}\n").unwrap();
+        let rev_a = coord_bridge::test_stage_and_commit(
+            &repo_root,
+            vec!["Source/ProjectKodiak/Vehicle/KodiakHitchComponent.cpp".to_owned()],
+            "Commit Rev A",
+            "shawn",
+        )
+        .await;
+
+        let snap_a = build_snapshot_async(&repo_root, None).await;
+        assert_eq!(snap_a.branch_head.as_deref(), Some(rev_a.as_str()));
+        assert!(!repo_root.join(".boards/coord/head_revision").exists());
+        assert!(!snap_a
+            .warnings
+            .iter()
+            .any(|w| w.code == CoordWarningCode::HeadUnknown));
 
         let card = task_board::TaskCard {
             id: "KOD-139".to_owned(),
@@ -4937,15 +5481,25 @@ mod tests {
             updated_at: now_epoch_millis(),
         };
         let _ = task_board::board_save_card_json(
-            &repo.path().to_string_lossy(),
+            &repo_root.to_string_lossy(),
             &serde_json::to_string(&card).unwrap(),
         )
         .unwrap();
 
-        set_branch_head_override(repo.path(), "head_rev_22222222").unwrap();
+        // Advance HEAD to Rev B in real Lore history.
+        fs::write(&target, "void TickHitch()\n{\n    float Damp = 1.5f;\n}\n").unwrap();
+        let rev_b = coord_bridge::test_stage_and_commit(
+            &repo_root,
+            vec!["Source/ProjectKodiak/Vehicle/KodiakHitchComponent.cpp".to_owned()],
+            "Commit Rev B",
+            "shawn",
+        )
+        .await;
+        assert_ne!(rev_a, rev_b);
+
         let mut backend = DirectoryCoordRemoteBackend::new(temp_dir_on_d("remote2").keep());
-        let claim = update_claim(
-            repo.path(),
+        let claim = update_claim_with_head(
+            &repo_root,
             &mut backend,
             None,
             ClaimUpdateRequest {
@@ -4954,7 +5508,7 @@ mod tests {
                 via_relay_by: None,
                 card_id: "KOD-142".to_owned(),
                 branch: "main".to_owned(),
-                base_revision: "old_rev_11111111".to_owned(),
+                base_revision: rev_a.clone(),
                 claimed_paths: vec![
                     "Source/ProjectKodiak/Vehicle/KodiakHitchComponent.cpp".to_owned()
                 ],
@@ -4964,6 +5518,7 @@ mod tests {
                 lease_ttl_seconds: Some(900),
                 release: false,
             },
+            Some(&rev_b),
         )
         .unwrap();
         assert!(claim
@@ -4976,8 +5531,8 @@ mod tests {
             .any(|w| w.code == CoordWarningCode::StaleBase));
 
         let diff = "--- a/Source/ProjectKodiak/Vehicle/KodiakHitchComponent.cpp\n+++ b/Source/ProjectKodiak/Vehicle/KodiakHitchComponent.cpp\n@@ -1,4 +1,4 @@\n void TickHitch()\n {\n-    float Damp = 1.0f;\n+    float Damp = 2.5f;\n }\n";
-        let proposed = propose_patch(
-            repo.path(),
+        let proposed = propose_patch_with_head(
+            &repo_root,
             &mut backend,
             None,
             ProposePatchRequest {
@@ -4985,10 +5540,10 @@ mod tests {
                 actor_kind: ActorKind::Agent,
                 display_name: None,
                 via_relay: None,
-                idempotency_key: Some("prop-dirty-1".to_owned()),
+                idempotency_key: Some("prop-stale-1".to_owned()),
                 card_id: "KOD-142".to_owned(),
                 branch: "main".to_owned(),
-                base_revision: "old_rev_11111111".to_owned(),
+                base_revision: rev_a.clone(),
                 title: "Tune damping".to_owned(),
                 summary: "Raise damping coefficient".to_owned(),
                 unified_diff: diff.to_owned(),
@@ -5004,10 +5559,16 @@ mod tests {
                     sha256: None,
                 }],
             },
+            Some(&rev_b),
         )
         .unwrap();
+        assert!(proposed
+            .proposal
+            .warnings
+            .iter()
+            .any(|w| w.code == CoordWarningCode::StaleBase));
         review_proposal(
-            repo.path(),
+            &repo_root,
             &mut backend,
             None,
             &proposed.proposal.proposal_id,
@@ -5019,42 +5580,345 @@ mod tests {
         )
         .unwrap();
 
-        // Stale base revision must be rejected with patch_hash_or_base_mismatch before touching files.
-        let stale_err =
-            stage_patch_proposal(repo.path(), "shawn", None, &proposed.proposal.proposal_id)
-                .expect_err("stale base must be refused");
+        let stale_err = stage_patch_proposal_async(
+            &repo_root,
+            None,
+            &proposed.proposal.proposal_id,
+            StageProposalRequest {
+                actor_id: "shawn".to_owned(),
+                expected_checksum_sha256: Some(proposed.proposal.checksum_sha256.clone()),
+                expected_base_revision: Some(rev_a),
+                fail_after_write_index: None,
+            },
+        )
+        .await
+        .expect_err("stale base must fail closed against Rev B HEAD");
         assert_eq!(stale_err.code, "patch_hash_or_base_mismatch");
-
-        // Align head with proposal base, then verify dirty unsaved edits are preserved untouched.
-        set_branch_head_override(repo.path(), "old_rev_11111111").unwrap();
-        let dirty_content =
-            "void TickHitch()\n{\n    float Damp = 9.9f; // local unsaved experiment\n}\n";
-        fs::write(&target, dirty_content).unwrap();
-        let staged =
-            stage_patch_proposal(repo.path(), "shawn", None, &proposed.proposal.proposal_id)
-                .unwrap();
-        assert!(!staged.staged);
-        assert!(staged.dirty_preserved);
-        assert_eq!(fs::read_to_string(&target).unwrap(), dirty_content);
-        assert!(Path::new(&staged.backup_dir).exists());
-        assert!(staged.exported_patch_path.is_some());
+        assert_eq!(
+            stale_err.resolved_head_revision.as_deref(),
+            Some(rev_b.as_str())
+        );
+        assert!(fs::read_to_string(&target).unwrap().contains("1.5f"));
     }
 
-    #[test]
-    fn stage_transaction_hash_base_gate_editor_lock_and_all_or_nothing_rollback() {
-        let repo = temp_dir_on_d("tx-stage");
+    #[tokio::test]
+    async fn fail_closed_unknown_head_uninitialized_and_unborn_repo() {
+        use crate::lore_adapter::coord_bridge;
+
+        let remote = temp_dir_on_d("unhead-remote");
+        let mut backend = DirectoryCoordRemoteBackend::new(remote.path());
+
+        // 1) Plain uninitialized directory with empty and forged baseRevision.
+        let plain = temp_dir_on_d("uninit");
+        let src_dir = plain.path().join("Source/ProjectKodiak/Vehicle");
+        fs::create_dir_all(&src_dir).unwrap();
+        let target = src_dir.join("Axle.cpp");
+        let orig = "void UpdateAxle()\n{\n    int Mode = 1;\n}\n";
+        fs::write(&target, orig).unwrap();
+
+        let snap_plain = build_snapshot_async(plain.path(), None).await;
+        assert!(snap_plain.branch_head.is_none());
+        assert!(snap_plain
+            .warnings
+            .iter()
+            .any(|w| w.code == CoordWarningCode::HeadUnknown));
+
+        let diff = "--- a/Source/ProjectKodiak/Vehicle/Axle.cpp\n+++ b/Source/ProjectKodiak/Vehicle/Axle.cpp\n@@ -1,4 +1,4 @@\n void UpdateAxle()\n {\n-    int Mode = 1;\n+    int Mode = 2;\n }\n";
+        for (label, base_rev) in [("empty", ""), ("forged", "deadbeef12345678")] {
+            let prop = propose_patch_with_head(
+                plain.path(),
+                &mut backend,
+                None,
+                ProposePatchRequest {
+                    actor_id: "amin-codex".to_owned(),
+                    actor_kind: ActorKind::Agent,
+                    display_name: None,
+                    via_relay: None,
+                    idempotency_key: Some(format!("uninit-{label}")),
+                    card_id: "KOD-199".to_owned(),
+                    branch: "main".to_owned(),
+                    base_revision: base_rev.to_owned(),
+                    title: "Uninit test".to_owned(),
+                    summary: "Must fail closed".to_owned(),
+                    unified_diff: diff.to_owned(),
+                    checksum_sha256: None,
+                    binary_manifest: Vec::new(),
+                    test_evidence: Vec::new(),
+                    screenshots: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+            assert!(prop
+                .proposal
+                .warnings
+                .iter()
+                .any(|w| w.code == CoordWarningCode::HeadUnknown));
+            review_proposal(
+                plain.path(),
+                &mut backend,
+                None,
+                &prop.proposal.proposal_id,
+                ReviewProposalRequest {
+                    actor_id: "shawn".to_owned(),
+                    decision: ProposalReviewState::ApprovedForHandoff,
+                    notes: "ok".to_owned(),
+                },
+            )
+            .unwrap();
+            let err = stage_patch_proposal_async(
+                plain.path(),
+                None,
+                &prop.proposal.proposal_id,
+                StageProposalRequest {
+                    actor_id: "shawn".to_owned(),
+                    expected_checksum_sha256: Some(prop.proposal.checksum_sha256.clone()),
+                    expected_base_revision: None,
+                    fail_after_write_index: None,
+                },
+            )
+            .await
+            .expect_err("uninitialized repo must fail closed");
+            assert_eq!(err.code, "head_revision_unavailable");
+            assert_eq!(fs::read_to_string(&target).unwrap(), orig);
+        }
+
+        // 2) Initialized Lore repo with zero commits (unborn HEAD).
+        let unborn_base = temp_dir_on_d("unborn");
+        let unborn_str =
+            coord_bridge::test_init_offline_repo(unborn_base.path(), "kodiak-unborn", "shawn")
+                .await;
+        let unborn = PathBuf::from(&unborn_str);
+        fs::create_dir_all(unborn.join("Source/ProjectKodiak/Vehicle")).unwrap();
+        let unborn_file = unborn.join("Source/ProjectKodiak/Vehicle/Axle.cpp");
+        fs::write(&unborn_file, orig).unwrap();
+
+        let snap_unborn = build_snapshot_async(&unborn, None).await;
+        assert!(snap_unborn.branch_head.is_none());
+        assert!(snap_unborn
+            .warnings
+            .iter()
+            .any(|w| w.code == CoordWarningCode::HeadUnknown));
+
+        let prop_unborn = propose_patch_with_head(
+            &unborn,
+            &mut backend,
+            None,
+            ProposePatchRequest {
+                actor_id: "amin-codex".to_owned(),
+                actor_kind: ActorKind::Agent,
+                display_name: None,
+                via_relay: None,
+                idempotency_key: Some("unborn-1".to_owned()),
+                card_id: "KOD-199".to_owned(),
+                branch: "main".to_owned(),
+                base_revision: "0".repeat(64),
+                title: "Unborn HEAD test".to_owned(),
+                summary: "Must fail closed".to_owned(),
+                unified_diff: diff.to_owned(),
+                checksum_sha256: None,
+                binary_manifest: Vec::new(),
+                test_evidence: Vec::new(),
+                screenshots: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        review_proposal(
+            &unborn,
+            &mut backend,
+            None,
+            &prop_unborn.proposal.proposal_id,
+            ReviewProposalRequest {
+                actor_id: "shawn".to_owned(),
+                decision: ProposalReviewState::ApprovedForHandoff,
+                notes: "ok".to_owned(),
+            },
+        )
+        .unwrap();
+        let unborn_err = stage_patch_proposal_async(
+            &unborn,
+            None,
+            &prop_unborn.proposal.proposal_id,
+            StageProposalRequest {
+                actor_id: "shawn".to_owned(),
+                expected_checksum_sha256: None,
+                expected_base_revision: None,
+                fail_after_write_index: None,
+            },
+        )
+        .await
+        .expect_err("unborn repo must fail closed");
+        assert_eq!(unborn_err.code, "head_revision_unavailable");
+        assert_eq!(fs::read_to_string(&unborn_file).unwrap(), orig);
+    }
+
+    #[tokio::test]
+    async fn lore_dirty_prestaged_and_editor_swap_block_staging() {
+        use crate::lore_adapter::coord_bridge;
+
+        let base_dir = temp_dir_on_d("dirty-block");
+        let repo_str =
+            coord_bridge::test_init_offline_repo(base_dir.path(), "kodiak-dirty-block", "shawn")
+                .await;
+        let repo_root = PathBuf::from(&repo_str);
+        let src_dir = repo_root.join("Source/ProjectKodiak/Vehicle");
+        fs::create_dir_all(&src_dir).unwrap();
+        let file_a = src_dir.join("Axle.cpp");
+        let orig_a = "void UpdateAxle()\n{\n    int Mode = 1;\n}\n";
+        fs::write(&file_a, orig_a).unwrap();
+        let rel_a = "Source/ProjectKodiak/Vehicle/Axle.cpp".to_owned();
+        let rev = coord_bridge::test_stage_and_commit(
+            &repo_root,
+            vec![rel_a.clone()],
+            "Initial Axle.cpp",
+            "shawn",
+        )
+        .await;
+
+        let mut backend = DirectoryCoordRemoteBackend::new(temp_dir_on_d("dirty-remote").keep());
+        let diff = "--- a/Source/ProjectKodiak/Vehicle/Axle.cpp\n+++ b/Source/ProjectKodiak/Vehicle/Axle.cpp\n@@ -1,4 +1,4 @@\n void UpdateAxle()\n {\n-    int Mode = 1;\n+    int Mode = 2;\n }\n";
+        let proposed = propose_patch_with_head(
+            &repo_root,
+            &mut backend,
+            None,
+            ProposePatchRequest {
+                actor_id: "hannah-codex".to_owned(),
+                actor_kind: ActorKind::Agent,
+                display_name: None,
+                via_relay: None,
+                idempotency_key: Some("dirty-prop-1".to_owned()),
+                card_id: "KOD-201".to_owned(),
+                branch: "main".to_owned(),
+                base_revision: rev.clone(),
+                title: "Axle patch".to_owned(),
+                summary: "Pre-flight block test".to_owned(),
+                unified_diff: diff.to_owned(),
+                checksum_sha256: None,
+                binary_manifest: Vec::new(),
+                test_evidence: Vec::new(),
+                screenshots: Vec::new(),
+            },
+            Some(&rev),
+        )
+        .unwrap();
+        let prop_id = &proposed.proposal.proposal_id;
+        let checksum = &proposed.proposal.checksum_sha256;
+        review_proposal(
+            &repo_root,
+            &mut backend,
+            None,
+            prop_id,
+            ReviewProposalRequest {
+                actor_id: "shawn".to_owned(),
+                decision: ProposalReviewState::ApprovedForHandoff,
+                notes: "OK".to_owned(),
+            },
+        )
+        .unwrap();
+
+        // 1) Unstaged dirty working-tree modification blocks staging.
+        let dirty_text = "void UpdateAxle()\n{\n    int Mode = 99; // dirty\n}\n";
+        fs::write(&file_a, dirty_text).unwrap();
+        let dirty_err = stage_patch_proposal_async(
+            &repo_root,
+            None,
+            prop_id,
+            StageProposalRequest {
+                actor_id: "shawn".to_owned(),
+                expected_checksum_sha256: Some(checksum.clone()),
+                expected_base_revision: Some(rev.clone()),
+                fail_after_write_index: None,
+            },
+        )
+        .await
+        .expect_err("dirty tracked file must block staging");
+        assert_eq!(dirty_err.code, "workspace_dirty_or_staged");
+        assert!(dirty_err.blocking_paths.contains(&rel_a));
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), dirty_text);
+
+        // 2) Pre-staged Lore change blocks staging without altering staged content.
+        coord_bridge::test_stage_only(&repo_root, vec![rel_a.clone()]).await;
+        let prestaged_err = stage_patch_proposal_async(
+            &repo_root,
+            None,
+            prop_id,
+            StageProposalRequest {
+                actor_id: "shawn".to_owned(),
+                expected_checksum_sha256: Some(checksum.clone()),
+                expected_base_revision: Some(rev.clone()),
+                fail_after_write_index: None,
+            },
+        )
+        .await
+        .expect_err("pre-staged file must block staging");
+        assert_eq!(prestaged_err.code, "workspace_dirty_or_staged");
+        assert!(prestaged_err.blocking_paths.contains(&rel_a));
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), dirty_text);
+        let still_staged =
+            coord_bridge::inspect_workspace(&repo_root, &[rel_a.clone()], None, "shawn")
+                .await
+                .unwrap();
+        assert!(still_staged
+            .file_entries
+            .iter()
+            .any(|e| e.path == rel_a && e.flag_staged));
+
+        // Cleanly unstage and restore, then verify editor swap file also blocks staging.
+        coord_bridge::unstage_paths(&repo_root, &[rel_a.clone()], true)
+            .await
+            .unwrap();
+        fs::write(&file_a, orig_a).unwrap();
+        coord_bridge::refresh_workspace_caches(&repo_root).await;
+
+        let swp = src_dir.join(".Axle.cpp.swp");
+        fs::write(&swp, b"vim-swap").unwrap();
+        let swp_err = stage_patch_proposal_async(
+            &repo_root,
+            None,
+            prop_id,
+            StageProposalRequest {
+                actor_id: "shawn".to_owned(),
+                expected_checksum_sha256: Some(checksum.clone()),
+                expected_base_revision: Some(rev),
+                fail_after_write_index: None,
+            },
+        )
+        .await
+        .expect_err("active editor swap must block staging");
+        assert_eq!(swp_err.code, "workspace_dirty_or_staged");
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), orig_a);
+        fs::remove_file(&swp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn verified_real_staging_and_verified_mid_batch_rollback() {
+        use crate::lore_adapter::coord_bridge;
+
+        let base_dir = temp_dir_on_d("tx-stage");
+        let repo_str =
+            coord_bridge::test_init_offline_repo(base_dir.path(), "kodiak-tx-stage", "shawn").await;
+        let repo_root = PathBuf::from(&repo_str);
         let mut backend = DirectoryCoordRemoteBackend::new(temp_dir_on_d("tx-remote").keep());
-        let src_dir = repo.path().join("Source/ProjectKodiak/Vehicle");
+        let src_dir = repo_root.join("Source/ProjectKodiak/Vehicle");
         fs::create_dir_all(&src_dir).unwrap();
         let file_a = src_dir.join("Axle.cpp");
         let file_b = src_dir.join("Brake.cpp");
+        let rel_a = "Source/ProjectKodiak/Vehicle/Axle.cpp".to_owned();
+        let rel_b = "Source/ProjectKodiak/Vehicle/Brake.cpp".to_owned();
         let orig_a = "void UpdateAxle()\n{\n    int Mode = 1;\n}\n";
         fs::write(&file_a, orig_a).unwrap();
-        set_branch_head_override(repo.path(), "base_rev_aaaa1111").unwrap();
+        let rev = coord_bridge::test_stage_and_commit(
+            &repo_root,
+            vec![rel_a.clone()],
+            "Initial Axle.cpp",
+            "shawn",
+        )
+        .await;
 
         let diff = "--- a/Source/ProjectKodiak/Vehicle/Axle.cpp\n+++ b/Source/ProjectKodiak/Vehicle/Axle.cpp\n@@ -1,4 +1,4 @@\n void UpdateAxle()\n {\n-    int Mode = 1;\n+    int Mode = 2;\n }\n--- /dev/null\n+++ b/Source/ProjectKodiak/Vehicle/Brake.cpp\n@@ -0,0 +1,4 @@\n+void UpdateBrake()\n+{\n+    int Mode = 3;\n+}\n";
-        let proposed = propose_patch(
-            repo.path(),
+        let proposed = propose_patch_with_head(
+            &repo_root,
             &mut backend,
             None,
             ProposePatchRequest {
@@ -5065,7 +5929,7 @@ mod tests {
                 idempotency_key: Some("tx-prop-1".to_owned()),
                 card_id: "KOD-200".to_owned(),
                 branch: "main".to_owned(),
-                base_revision: "base_rev_aaaa1111".to_owned(),
+                base_revision: rev.clone(),
                 title: "Two-file axle + brake patch".to_owned(),
                 summary: "Transactional staging test".to_owned(),
                 unified_diff: diff.to_owned(),
@@ -5074,19 +5938,30 @@ mod tests {
                 test_evidence: Vec::new(),
                 screenshots: Vec::new(),
             },
+            Some(&rev),
         )
         .unwrap();
         let prop_id = &proposed.proposal.proposal_id;
         let checksum = &proposed.proposal.checksum_sha256;
 
-        // Pending proposal must fail with proposal_not_approved.
-        let pending_err = stage_patch_proposal(repo.path(), "shawn", None, prop_id)
-            .expect_err("pending proposal rejected");
+        // Pending and changes_requested proposals must fail with proposal_not_approved.
+        let pending_err = stage_patch_proposal_async(
+            &repo_root,
+            None,
+            prop_id,
+            StageProposalRequest {
+                actor_id: "shawn".to_owned(),
+                expected_checksum_sha256: None,
+                expected_base_revision: None,
+                fail_after_write_index: None,
+            },
+        )
+        .await
+        .expect_err("pending proposal rejected");
         assert_eq!(pending_err.code, "proposal_not_approved");
 
-        // changes_requested proposal must also fail.
         review_proposal(
-            repo.path(),
+            &repo_root,
             &mut backend,
             None,
             prop_id,
@@ -5098,15 +5973,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            stage_patch_proposal(repo.path(), "shawn", None, prop_id)
-                .unwrap_err()
-                .code,
+            stage_patch_proposal_async(
+                &repo_root,
+                None,
+                prop_id,
+                StageProposalRequest {
+                    actor_id: "shawn".to_owned(),
+                    expected_checksum_sha256: None,
+                    expected_base_revision: None,
+                    fail_after_write_index: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
             "proposal_not_approved"
         );
 
-        // Approve, then reject mismatched caller checksum or base.
+        // Approve, then reject mismatched caller checksum.
         review_proposal(
-            repo.path(),
+            &repo_root,
             &mut backend,
             None,
             prop_id,
@@ -5118,77 +6004,106 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            stage_patch_proposal_with_options(
-                repo.path(),
+            stage_patch_proposal_async(
+                &repo_root,
                 None,
                 prop_id,
                 StageProposalRequest {
                     actor_id: "shawn".to_owned(),
                     expected_checksum_sha256: Some("0".repeat(64)),
-                    expected_base_revision: Some("base_rev_aaaa1111".to_owned()),
+                    expected_base_revision: Some(rev.clone()),
                     fail_after_write_index: None,
                 },
             )
+            .await
             .unwrap_err()
             .code,
             "patch_hash_or_base_mismatch"
         );
 
-        // Active editor swap file must block staging without altering target file.
-        let swp = src_dir.join(".Axle.cpp.swp");
-        fs::write(&swp, b"vim-swap").unwrap();
-        let locked = stage_patch_proposal_with_options(
-            repo.path(),
+        // Mid-batch failure after file 0 (Axle.cpp) is written AND staged in real Lore:
+        // rollback must unstage Axle.cpp, restore exact bytes, remove Brake.cpp, and verify flagStaged == false.
+        let tx_err = stage_patch_proposal_async(
+            &repo_root,
             None,
             prop_id,
             StageProposalRequest {
                 actor_id: "shawn".to_owned(),
                 expected_checksum_sha256: Some(checksum.clone()),
-                expected_base_revision: Some("base_rev_aaaa1111".to_owned()),
-                fail_after_write_index: None,
+                expected_base_revision: Some(rev.clone()),
+                fail_after_write_index: Some(0),
             },
         )
-        .unwrap();
-        assert!(!locked.staged);
-        assert!(locked.dirty_preserved);
-        assert_eq!(fs::read_to_string(&file_a).unwrap(), orig_a);
-        assert!(!file_b.exists());
-        fs::remove_file(&swp).unwrap();
-
-        // Mid-batch failure after writing both files must roll back file_a and remove new file_b.
-        let tx_err = stage_patch_proposal_with_options(
-            repo.path(),
-            None,
-            prop_id,
-            StageProposalRequest {
-                actor_id: "shawn".to_owned(),
-                expected_checksum_sha256: Some(checksum.clone()),
-                expected_base_revision: Some("base_rev_aaaa1111".to_owned()),
-                fail_after_write_index: Some(1),
-            },
-        )
+        .await
         .expect_err("simulated mid-batch failure");
         assert_eq!(tx_err.code, "stage_transaction_rolled_back");
+        assert_eq!(tx_err.rollback_verified, Some(true));
         assert_eq!(fs::read_to_string(&file_a).unwrap(), orig_a);
         assert!(!file_b.exists());
+        let after_rollback = coord_bridge::inspect_workspace(
+            &repo_root,
+            &[rel_a.clone(), rel_b.clone()],
+            None,
+            "shawn",
+        )
+        .await
+        .unwrap();
+        assert!(
+            !after_rollback
+                .file_entries
+                .iter()
+                .any(|e| (e.path == rel_a || e.path == rel_b) && e.flag_staged),
+            "unexpected staged entries after rollback: {:?}",
+            after_rollback.file_entries
+        );
+        assert!(
+            !after_rollback
+                .file_entries
+                .iter()
+                .any(|e| e.path == rel_a || e.path == rel_b),
+            "unexpected dirty entries after rollback: {:?}",
+            after_rollback.file_entries
+        );
 
-        // Clean staging succeeds and stamps closed_at_epoch_secs for 30-day retention.
-        let ok = stage_patch_proposal_with_options(
-            repo.path(),
+        // Clean staging succeeds, verifies flagStaged == true in real Lore, and stamps closed_at_epoch_secs.
+        let ok = stage_patch_proposal_async(
+            &repo_root,
             None,
             prop_id,
             StageProposalRequest {
                 actor_id: "shawn".to_owned(),
                 expected_checksum_sha256: Some(checksum.clone()),
-                expected_base_revision: Some("base_rev_aaaa1111".to_owned()),
+                expected_base_revision: Some(rev.clone()),
                 fail_after_write_index: None,
             },
         )
+        .await
         .unwrap();
         assert!(ok.staged);
+        assert_eq!(ok.resolved_head_revision, rev);
+        assert!(ok.verified_staged_paths.contains(&rel_a));
+        assert!(ok.verified_staged_paths.contains(&rel_b));
         assert!(fs::read_to_string(&file_a).unwrap().contains("Mode = 2"));
         assert!(file_b.exists());
-        let saved_prop = load_proposals(repo.path())
+
+        let after_stage = coord_bridge::inspect_workspace(
+            &repo_root,
+            &[rel_a.clone(), rel_b.clone()],
+            None,
+            "shawn",
+        )
+        .await
+        .unwrap();
+        assert!(after_stage
+            .file_entries
+            .iter()
+            .any(|e| e.path == rel_a && e.flag_staged));
+        assert!(after_stage
+            .file_entries
+            .iter()
+            .any(|e| e.path == rel_b && e.flag_staged));
+
+        let saved_prop = load_proposals(&repo_root)
             .into_iter()
             .find(|p| p.proposal_id == *prop_id)
             .unwrap();

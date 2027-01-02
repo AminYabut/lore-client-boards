@@ -28,7 +28,7 @@ struct LoreFilePreviewStreamHeader {
 /// 旧实现会让工作区扫描创建 staged anchor。直接在读路径迁移会再次产生副作用，
 /// 因此只在用户已经发起 Stage 写操作时处理；一旦检测到真实 Stage、Merge 或冲突
 /// 标记就保持原状，绝不以工作区最新内容重建并覆盖用户已有的待提交集合。
-fn reset_legacy_dirty_only_anchor_before_stage(
+pub(super) fn reset_legacy_dirty_only_anchor_before_stage(
     repository_path: &str,
 ) -> Result<(), LoreCommandError> {
     // 先用 `revision_only: 1` + `local = 1` 做零树遍历探针，确认没有 staged anchor 时立即返回，
@@ -1418,7 +1418,7 @@ pub async fn lore_ignore_paths(
     .await
 }
 
-fn append_ignore_rules(
+pub(super) fn append_ignore_rules(
     repository_path: &str,
     paths: Vec<String>,
     by_extension: bool,

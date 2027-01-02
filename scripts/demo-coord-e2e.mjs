@@ -72,6 +72,68 @@ function receipt(step, payload) {
   process.stdout.write(`${JSON.stringify({ step, ...payload })}\n`)
 }
 
+let nextLoreReqId = 1
+
+function loreExec(command, args) {
+  const payload = JSON.stringify({
+    requestId: `demo-lore-${nextLoreReqId++}`,
+    confirmed: true,
+    action: { command, args }
+  })
+  const res = spawnSync(daemonExe, ['--lore-exec', '-'], {
+    input: payload,
+    encoding: 'utf8',
+    cwd: repoRoot
+  })
+  if (res.status !== 0) {
+    throw new Error(`lore-exec ${command} exited ${res.status}: ${res.stderr || res.stdout}`)
+  }
+  const envelope = JSON.parse((res.stdout || '{}').trim() || '{}')
+  if (envelope.Err) {
+    throw new Error(`lore-exec ${command} failed (${envelope.Err.code}): ${envelope.Err.message}`)
+  }
+  return envelope.Ok
+}
+
+function loreInitRepo(dir, name, identity) {
+  const res = loreExec('lore_repository_initialize', {
+    directoryPath: dir,
+    repositoryName: name,
+    description: 'ProjectKodiak coordination channel E2E demo repo',
+    repositoryIdentity: identity,
+    defaultIdentity: identity,
+    useSharedStore: false,
+    sharedStorePath: null
+  })
+  if (res.result.status !== 0) throw new Error(`lore_repository_initialize failed: status ${res.result.status}`)
+  return res.repositoryPath
+}
+
+function loreStageAndCommit(repoPath, paths, message, identity) {
+  const staged = loreExec('lore_stage', { repositoryPath: repoPath, paths })
+  if (staged.status !== 0) throw new Error(`lore_stage failed: status ${staged.status}`)
+  const commit = loreExec('lore_commit', {
+    repositoryPath: repoPath,
+    message,
+    defaultIdentity: identity
+  })
+  if (commit.status !== 0) throw new Error(`lore_commit failed: status ${commit.status}`)
+  const rev = commit.events.find((e) => e.tagName === 'revisionCommitRevision')?.data?.revision
+  if (!rev) throw new Error('Missing revisionCommitRevision hash')
+  return rev
+}
+
+function loreStatus(repoPath, paths) {
+  const res = loreExec('lore_repository_status_paths', { repositoryPath: repoPath, paths })
+  if (res.status !== 0) throw new Error(`lore_repository_status_paths failed: status ${res.status}`)
+  return res.events
+    .filter((e) => e.tagName === 'repositoryStatusFile')
+    .map((e) => ({
+      path: String(e.data?.path ?? ''),
+      flagStaged: e.data?.flagStaged === true || e.data?.flagStaged === 1
+    }))
+}
+
 async function main() {
   if (!existsSync(daemonExe)) {
     throw new Error(
@@ -80,7 +142,8 @@ async function main() {
   }
 
   const sharedRemote = tempDir('remote')
-  const shawnRepo = tempDir('shawn')
+  const shawnRepoBase = tempDir('shawn')
+  const shawnRepo = loreInitRepo(shawnRepoBase, 'ProjectKodiak-Demo', 'shawn')
   const shawnCfg = tempDir('shawn-cfg')
   const aminRepo = tempDir('amin')
   const aminCfg = tempDir('amin-cfg')
@@ -89,10 +152,10 @@ async function main() {
   const assets = tempDir('assets')
 
   ensureDir(join(shawnRepo, 'Source', 'ProjectKodiak', 'UI'))
+  const relHudPath = 'Source/ProjectKodiak/UI/KodiakTowHudWidget.cpp'
   const hudPath = join(shawnRepo, 'Source', 'ProjectKodiak', 'UI', 'KodiakTowHudWidget.cpp')
   writeFileSync(hudPath, 'void RefreshGauge()\n{\n    int BrakeGain = 0;\n}\n', 'utf8')
-  ensureDir(join(shawnRepo, '.boards', 'coord'))
-  writeFileSync(join(shawnRepo, '.boards', 'coord', 'head_revision'), 'f309e12a44c8', 'utf8')
+  const rev1 = loreStageAndCommit(shawnRepo, [relHudPath], 'Initial tow HUD widget', 'shawn')
 
   const diffPath = join(assets, 'kod-148.diff')
   writeFileSync(
@@ -189,7 +252,7 @@ async function main() {
       '--branch',
       'feat/hud-trailer-brake',
       '--base-revision',
-      'f309e12a44c8',
+      rev1,
       '--to',
       'hannah-codex,amin-codex',
       '--idempotency-key',
@@ -256,7 +319,7 @@ async function main() {
       '--branch',
       'feat/hud-trailer-brake',
       '--base-revision',
-      'f309e12a44c8',
+      rev1,
       '--title',
       'Add trailer brake gain readout to tow HUD widget',
       '--diff',
@@ -340,12 +403,23 @@ async function main() {
       '--checksum',
       propChecksum,
       '--base-revision',
-      'f309e12a44c8'
+      rev1
     ])
+    if (stage.exitCode !== 0 || stage.body?.result?.staged !== true) {
+      throw new Error(`stage-patch failed: ${JSON.stringify(stage)}`)
+    }
+    const statusAfterStage = loreStatus(shawnRepo, [relHudPath])
+    const loreFlagStagedVerified = statusAfterStage.some((e) => e.path === relHudPath && e.flagStaged)
+    if (!loreFlagStagedVerified) {
+      throw new Error(`Expected Lore flagStaged === true for ${relHudPath}, got: ${JSON.stringify(statusAfterStage)}`)
+    }
     receipt('7_shawn_hash_base_gated_stage', {
       reviewState: review.body.proposal.reviewState,
       staged: stage.body.result.staged,
+      resolvedHeadRevision: stage.body.result.resolvedHeadRevision,
       stagedPaths: stage.body.result.stagedPaths,
+      verifiedStagedPaths: stage.body.result.verifiedStagedPaths,
+      loreFlagStagedVerified,
       dirtyPreserved: stage.body.result.dirtyPreserved,
       backupExists: existsSync(stage.body.result.backupDir),
       updatedLine: readFileSync(hudPath, 'utf8').includes('BrakeGain = 75')
@@ -404,7 +478,7 @@ async function main() {
   } finally {
     shawn.stop()
     amin.stop()
-    for (const dir of [sharedRemote, shawnRepo, shawnCfg, aminRepo, aminCfg, hannahRepo, hannahCfg, assets]) {
+    for (const dir of [sharedRemote, shawnRepoBase, shawnCfg, aminRepo, aminCfg, hannahRepo, hannahCfg, assets]) {
       rmSync(dir, { recursive: true, force: true })
     }
   }

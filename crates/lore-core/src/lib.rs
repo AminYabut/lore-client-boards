@@ -33,3 +33,13 @@ pub(crate) fn initialize_lore() {
         let _ = lore::set_thread_limit(limit);
     });
 }
+
+/// Flushes all pending guarded Lore store write-back tasks to disk without shutting down the library.
+pub async fn flush_lore_stores() {
+    crate::lore_adapter::coord_bridge::flush_guarded_tasks().await;
+}
+
+/// Cleanly drains and shuts down the Lore library before standalone CLI/daemon exit.
+pub fn shutdown_lore() {
+    let _ = lore::shutdown();
+}

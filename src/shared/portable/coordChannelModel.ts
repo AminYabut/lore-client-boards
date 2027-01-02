@@ -33,7 +33,7 @@ export interface CoordEvidence {
   summary: string
 }
 
-export type CoordWarningCode = 'CLAIM_OVERLAP' | 'STALE_BASE'
+export type CoordWarningCode = 'CLAIM_OVERLAP' | 'STALE_BASE' | 'HEAD_UNKNOWN'
 
 export interface CoordWarning {
   code: CoordWarningCode
@@ -316,7 +316,9 @@ export interface CoordStageResult {
   proposalId: string
   staged: boolean
   dirtyPreserved: boolean
+  resolvedHeadRevision?: string
   stagedPaths: string[]
+  verifiedStagedPaths?: string[]
   dirtyPaths: string[]
   backupDir: string
   exportedPatchPath: string | null

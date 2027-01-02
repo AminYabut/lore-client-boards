@@ -64,6 +64,90 @@ function runCli(args: string[]) {
   return { exitCode: res.status ?? 1, data: parsed }
 }
 
+let nextLoreReqId = 1
+
+interface LoreEvent {
+  tagName?: string
+  data?: Record<string, unknown>
+}
+
+interface LoreOpResult {
+  status: number
+  events: LoreEvent[]
+}
+
+function loreExec<T>(command: string, args: Record<string, unknown>): T {
+  const reqId = `bun-lore-${nextLoreReqId}`
+  nextLoreReqId += 1
+  const payload = JSON.stringify({
+    requestId: reqId,
+    confirmed: true,
+    action: { command, args }
+  })
+  const res = spawnSync(daemonExe, ['--lore-exec', '-'], {
+    input: payload,
+    encoding: 'utf8',
+    cwd: repoRoot
+  })
+  if (res.status !== 0) {
+    throw new Error(`lore-exec ${command} exited ${res.status}: ${res.stderr || res.stdout}`)
+  }
+  const envelope = JSON.parse((res.stdout || '{}').trim() || '{}') as {
+    Ok?: T
+    Err?: { code?: string; message?: string }
+  }
+  if (envelope.Err) {
+    throw new Error(`lore-exec ${command} failed (${envelope.Err.code}): ${envelope.Err.message}`)
+  }
+  return envelope.Ok as T
+}
+
+function loreInitRepo(dir: string, name: string, identity: string): string {
+  const res = loreExec<{ repositoryPath: string; result: LoreOpResult }>('lore_repository_initialize', {
+    directoryPath: dir,
+    repositoryName: name,
+    description: 'Coord Bun integration test repo',
+    repositoryIdentity: identity,
+    defaultIdentity: identity,
+    useSharedStore: false,
+    sharedStorePath: null
+  })
+  if (res.result.status !== 0) throw new Error(`lore_repository_initialize status ${res.result.status}`)
+  return res.repositoryPath
+}
+
+function loreStageOnly(repoPath: string, paths: string[]) {
+  const res = loreExec<LoreOpResult>('lore_stage', { repositoryPath: repoPath, paths })
+  if (res.status !== 0) throw new Error(`lore_stage status ${res.status}`)
+}
+
+function loreStageAndCommit(repoPath: string, paths: string[], message: string, identity: string): string {
+  loreStageOnly(repoPath, paths)
+  const commit = loreExec<LoreOpResult>('lore_commit', {
+    repositoryPath: repoPath,
+    message,
+    defaultIdentity: identity
+  })
+  if (commit.status !== 0) throw new Error(`lore_commit status ${commit.status}`)
+  const revEvent = commit.events.find((e) => e.tagName === 'revisionCommitRevision')
+  const rev = revEvent?.data?.revision
+  if (typeof rev !== 'string' || !rev) throw new Error('Missing revisionCommitRevision hash')
+  return rev
+}
+
+function loreStatus(repoPath: string, paths?: string[]) {
+  const res = paths
+    ? loreExec<LoreOpResult>('lore_repository_status_paths', { repositoryPath: repoPath, paths })
+    : loreExec<LoreOpResult>('lore_repository_status', { repositoryPath: repoPath })
+  if (res.status !== 0) throw new Error(`lore_repository_status status ${res.status}`)
+  return res.events
+    .filter((e) => e.tagName === 'repositoryStatusFile')
+    .map((e) => ({
+      path: typeof e.data?.path === 'string' ? e.data.path : '',
+      flagStaged: e.data?.flagStaged === true || e.data?.flagStaged === 1
+    }))
+}
+
 const daemonReady = existsSync(daemonExe)
 
 describe('scripts/lore-coord.mjs end-to-end (pinned TLS + hardening)', () => {
@@ -71,7 +155,8 @@ describe('scripts/lore-coord.mjs end-to-end (pinned TLS + hardening)', () => {
     'covers pinned TLS pairing/rotation, auto-mirror & unassign cutoff, dual-offline dedup, hash+base staging, and revocation',
     async () => {
       const sharedRemote = makeTempDir('remote')
-      const shawnRepo = makeTempDir('shawn')
+      const shawnRepoBase = makeTempDir('shawn')
+      const shawnRepo = loreInitRepo(shawnRepoBase, 'kodiak-bun-srv', 'shawn')
       const shawnCfg = makeTempDir('shawn-cfg')
       const aminRepo = makeTempDir('amin')
       const aminCfg = makeTempDir('amin-cfg')
@@ -82,8 +167,12 @@ describe('scripts/lore-coord.mjs end-to-end (pinned TLS + hardening)', () => {
       mkdirSync(join(shawnRepo, 'Source', 'ProjectKodiak', 'UI'), { recursive: true })
       const hudFile = join(shawnRepo, 'Source', 'ProjectKodiak', 'UI', 'KodiakHud.cpp')
       writeFileSync(hudFile, 'void Render()\n{\n    int Gain = 0;\n}\n', 'utf8')
-      mkdirSync(join(shawnRepo, '.boards', 'coord'), { recursive: true })
-      writeFileSync(join(shawnRepo, '.boards', 'coord', 'head_revision'), 'rev_base_0001', 'utf8')
+      const baseRev = loreStageAndCommit(
+        shawnRepo,
+        ['Source/ProjectKodiak/UI/KodiakHud.cpp'],
+        'Initial KodiakHud.cpp',
+        'shawn'
+      )
 
       const diffFile = join(tempAssets, 'kod-148.diff')
       writeFileSync(
@@ -205,7 +294,7 @@ describe('scripts/lore-coord.mjs end-to-end (pinned TLS + hardening)', () => {
           '--card',
           'KOD-148',
           '--base-revision',
-          'rev_base_0001',
+          baseRev,
           '--to',
           'hannah-codex',
           '--idempotency-key',
@@ -266,7 +355,7 @@ describe('scripts/lore-coord.mjs end-to-end (pinned TLS + hardening)', () => {
           '--card',
           'KOD-148',
           '--base-revision',
-          'rev_base_0001',
+          baseRev,
           '--title',
           'HUD brake gain',
           '--diff',
@@ -537,7 +626,7 @@ describe('scripts/lore-coord.mjs end-to-end (pinned TLS + hardening)', () => {
           '--checksum',
           '0'.repeat(64),
           '--base-revision',
-          'rev_base_0001'
+          baseRev
         ])
         expect(badHashStage.exitCode).toBe(1)
         expect(badHashStage.data.error.code).toBe('patch_hash_or_base_mismatch')
@@ -554,10 +643,11 @@ describe('scripts/lore-coord.mjs end-to-end (pinned TLS + hardening)', () => {
           '--checksum',
           propChecksum,
           '--base-revision',
-          'rev_base_0001'
+          baseRev
         ])
-        expect(staged.exitCode).toBe(0)
-        expect(staged.data.result.dirtyPreserved).toBe(true)
+        expect(staged.exitCode).toBe(1)
+        expect(staged.data.status).toBe(409)
+        expect(staged.data.error.code).toBe('workspace_dirty_or_staged')
         expect(readFileSync(hudFile, 'utf8')).toBe(dirtyText)
 
         // 7. TLS pin rotation: grace mode publishes previous graceSpkiPin metadata for transitional
@@ -751,7 +841,318 @@ describe('scripts/lore-coord.mjs end-to-end (pinned TLS + hardening)', () => {
       } finally {
         shawnDaemon.stop()
         aminDaemon.stop()
-        for (const dir of [sharedRemote, shawnRepo, shawnCfg, aminRepo, aminCfg, hannahRepo, hannahCfg, tempAssets]) {
+        for (const dir of [
+          sharedRemote,
+          shawnRepoBase,
+          shawnCfg,
+          aminRepo,
+          aminCfg,
+          hannahRepo,
+          hannahCfg,
+          tempAssets
+        ]) {
+          rmSync(dir, { recursive: true, force: true })
+        }
+      }
+    }
+  )
+
+  test.skipIf(!daemonReady)(
+    'enforces authoritative Lore HEAD, fail-closed unknown HEAD, dirty/pre-staged blocks, verified staging, and verified rollback',
+    async () => {
+      const managedBase = makeTempDir('managed')
+      const managedRepo = loreInitRepo(managedBase, 'kodiak-managed', 'shawn')
+      const managedCfg = makeTempDir('managed-cfg')
+      const unbornBase = makeTempDir('unborn')
+      const unbornRepo = loreInitRepo(unbornBase, 'kodiak-unborn', 'shawn')
+      const unbornCfg = makeTempDir('unborn-cfg')
+      const plainRepo = makeTempDir('plain')
+      const plainCfg = makeTempDir('plain-cfg')
+      const assets = makeTempDir('managed-assets')
+
+      const srcDir = join(managedRepo, 'Source', 'ProjectKodiak', 'Vehicle')
+      mkdirSync(srcDir, { recursive: true })
+      const axleFile = join(srcDir, 'Axle.cpp')
+      const brakeFile = join(srcDir, 'Brake.cpp')
+      const relAxle = 'Source/ProjectKodiak/Vehicle/Axle.cpp'
+      const relBrake = 'Source/ProjectKodiak/Vehicle/Brake.cpp'
+      const axleV1 = 'void UpdateAxle()\n{\n    int Mode = 1;\n}\n'
+      const axleV2 = 'void UpdateAxle()\n{\n    int Mode = 2;\n}\n'
+      writeFileSync(axleFile, axleV1, 'utf8')
+      const revA = loreStageAndCommit(managedRepo, [relAxle], 'Commit Rev A', 'shawn')
+
+      mkdirSync(join(unbornRepo, 'Source', 'ProjectKodiak', 'Vehicle'), { recursive: true })
+      const unbornAxle = join(unbornRepo, 'Source', 'ProjectKodiak', 'Vehicle', 'Axle.cpp')
+      writeFileSync(unbornAxle, axleV1, 'utf8')
+      mkdirSync(join(plainRepo, 'Source', 'ProjectKodiak', 'Vehicle'), { recursive: true })
+      const plainAxle = join(plainRepo, 'Source', 'ProjectKodiak', 'Vehicle', 'Axle.cpp')
+      writeFileSync(plainAxle, axleV1, 'utf8')
+
+      const staleDiff = join(assets, 'stale.diff')
+      writeFileSync(
+        staleDiff,
+        '--- a/Source/ProjectKodiak/Vehicle/Axle.cpp\n+++ b/Source/ProjectKodiak/Vehicle/Axle.cpp\n@@ -1,4 +1,4 @@\n void UpdateAxle()\n {\n-    int Mode = 1;\n+    int Mode = 9;\n }\n',
+        'utf8'
+      )
+      const twoFileDiff = join(assets, 'two-file.diff')
+      writeFileSync(
+        twoFileDiff,
+        '--- a/Source/ProjectKodiak/Vehicle/Axle.cpp\n+++ b/Source/ProjectKodiak/Vehicle/Axle.cpp\n@@ -1,4 +1,4 @@\n void UpdateAxle()\n {\n-    int Mode = 2;\n+    int Mode = 5;\n }\n--- /dev/null\n+++ b/Source/ProjectKodiak/Vehicle/Brake.cpp\n@@ -0,0 +1,4 @@\n+void UpdateBrake()\n+{\n+    int Mode = 3;\n+}\n',
+        'utf8'
+      )
+
+      const managedDaemon = await startDaemon([
+        '--repo',
+        managedRepo,
+        '--config-dir',
+        managedCfg,
+        '--actor',
+        'shawn',
+        '--port',
+        '0'
+      ])
+      const unbornDaemon = await startDaemon([
+        '--repo',
+        unbornRepo,
+        '--config-dir',
+        unbornCfg,
+        '--actor',
+        'shawn',
+        '--port',
+        '0'
+      ])
+      const plainDaemon = await startDaemon([
+        '--repo',
+        plainRepo,
+        '--config-dir',
+        plainCfg,
+        '--actor',
+        'shawn',
+        '--port',
+        '0'
+      ])
+
+      try {
+        // 1. Authoritative HEAD resolves Rev A with zero fixture file; commit Rev B triggers STALE_BASE + 409 stage block.
+        const catchupA = runCli(['catchup', '--config-dir', managedCfg, '--agent', 'shawn'])
+        expect(catchupA.exitCode).toBe(0)
+        expect(catchupA.data.catchup.branchHead).toBe(revA)
+        expect(existsSync(join(managedRepo, '.boards', 'coord', 'head_revision'))).toBe(false)
+
+        writeFileSync(axleFile, axleV2, 'utf8')
+        const revB = loreStageAndCommit(managedRepo, [relAxle], 'Commit Rev B', 'shawn')
+        expect(revB).not.toBe(revA)
+
+        const staleProp = runCli([
+          'propose-patch',
+          '--config-dir',
+          managedCfg,
+          '--agent',
+          'amin-codex',
+          '--card',
+          'KOD-501',
+          '--base-revision',
+          revA,
+          '--title',
+          'Stale Rev A patch',
+          '--diff',
+          staleDiff,
+          '--idempotency-key',
+          'stale-rev-a-1'
+        ])
+        expect(staleProp.exitCode).toBe(0)
+        expect(
+          (staleProp.data.result.proposal.warnings as Array<{ code: string }>).some((w) => w.code === 'STALE_BASE')
+        ).toBe(true)
+        const stalePropId = String(staleProp.data.result.proposal.proposalId)
+        const staleChecksum = String(staleProp.data.result.proposal.checksumSha256)
+        expect(
+          runCli([
+            'review',
+            stalePropId,
+            '--config-dir',
+            managedCfg,
+            '--agent',
+            'shawn',
+            '--decision',
+            'approved_for_handoff'
+          ]).exitCode
+        ).toBe(0)
+        const staleStage = runCli([
+          'stage-patch',
+          stalePropId,
+          '--config-dir',
+          managedCfg,
+          '--agent',
+          'shawn',
+          '--checksum',
+          staleChecksum,
+          '--base-revision',
+          revA
+        ])
+        expect(staleStage.exitCode).toBe(1)
+        expect(staleStage.data.status).toBe(409)
+        expect(staleStage.data.error.code).toBe('patch_hash_or_base_mismatch')
+        expect(staleStage.data.error.resolvedHeadRevision).toBe(revB)
+
+        // 2. Fail-closed unknown HEAD on both plain uninitialized directory and unborn 0-commit Lore repo.
+        for (const [cfg, file] of [
+          [plainCfg, plainAxle],
+          [unbornCfg, unbornAxle]
+        ] as const) {
+          const catchupUnknown = runCli(['catchup', '--config-dir', cfg, '--agent', 'shawn'])
+          expect(catchupUnknown.exitCode).toBe(0)
+          expect(catchupUnknown.data.catchup.branchHead).toBeNull()
+          expect(
+            (catchupUnknown.data.catchup.warnings as Array<{ code: string }>).some((w) => w.code === 'HEAD_UNKNOWN')
+          ).toBe(true)
+
+          const propUnknown = runCli([
+            'propose-patch',
+            '--config-dir',
+            cfg,
+            '--agent',
+            'amin-codex',
+            '--card',
+            'KOD-502',
+            '--base-revision',
+            'deadbeef12345678',
+            '--title',
+            'Forged base against unknown HEAD',
+            '--diff',
+            staleDiff,
+            '--idempotency-key',
+            'unknown-head-1'
+          ])
+          expect(propUnknown.exitCode).toBe(0)
+          const pId = String(propUnknown.data.result.proposal.proposalId)
+          expect(
+            runCli(['review', pId, '--config-dir', cfg, '--agent', 'shawn', '--decision', 'approved_for_handoff'])
+              .exitCode
+          ).toBe(0)
+          const stagedUnknown = runCli(['stage-patch', pId, '--config-dir', cfg, '--agent', 'shawn'])
+          expect(stagedUnknown.exitCode).toBe(1)
+          expect(stagedUnknown.data.status).toBe(409)
+          expect(stagedUnknown.data.error.code).toBe('head_revision_unavailable')
+          expect(readFileSync(file, 'utf8')).toBe(axleV1)
+        }
+
+        // 3. Create valid Rev B multi-file proposal (Axle.cpp modified + Brake.cpp added).
+        const goodProp = runCli([
+          'propose-patch',
+          '--config-dir',
+          managedCfg,
+          '--agent',
+          'hannah-codex',
+          '--card',
+          'KOD-503',
+          '--base-revision',
+          revB,
+          '--title',
+          'Two-file Axle + Brake update',
+          '--diff',
+          twoFileDiff,
+          '--idempotency-key',
+          'good-rev-b-1'
+        ])
+        expect(goodProp.exitCode).toBe(0)
+        const goodPropId = String(goodProp.data.result.proposal.proposalId)
+        const goodChecksum = String(goodProp.data.result.proposal.checksumSha256)
+        expect(
+          runCli([
+            'review',
+            goodPropId,
+            '--config-dir',
+            managedCfg,
+            '--agent',
+            'shawn',
+            '--decision',
+            'approved_for_handoff'
+          ]).exitCode
+        ).toBe(0)
+
+        // Pre-staged Lore change blocks staging without overwriting or unstaging the user's change.
+        const prestagedText = 'void UpdateAxle()\n{\n    int Mode = 77;\n}\n'
+        writeFileSync(axleFile, prestagedText, 'utf8')
+        loreStageOnly(managedRepo, [relAxle])
+        const preStageBlocked = runCli([
+          'stage-patch',
+          goodPropId,
+          '--config-dir',
+          managedCfg,
+          '--agent',
+          'shawn',
+          '--checksum',
+          goodChecksum,
+          '--base-revision',
+          revB
+        ])
+        expect(preStageBlocked.exitCode).toBe(1)
+        expect(preStageBlocked.data.status).toBe(409)
+        expect(preStageBlocked.data.error.code).toBe('workspace_dirty_or_staged')
+        expect(readFileSync(axleFile, 'utf8')).toBe(prestagedText)
+        expect(loreStatus(managedRepo, [relAxle]).some((e) => e.path === relAxle && e.flagStaged)).toBe(true)
+
+        // Restore cleanly via Lore unstage.
+        loreExec<LoreOpResult>('lore_unstage', { repositoryPath: managedRepo, paths: [relAxle] })
+        writeFileSync(axleFile, axleV2, 'utf8')
+
+        // 4. Mid-batch failure after file 0 is written & staged rolls back file 0 and verifies flagStaged === false.
+        const rollbackRes = runCli([
+          'stage-patch',
+          goodPropId,
+          '--config-dir',
+          managedCfg,
+          '--agent',
+          'shawn',
+          '--checksum',
+          goodChecksum,
+          '--base-revision',
+          revB,
+          '--fail-after-write-index',
+          '0'
+        ])
+        expect(rollbackRes.exitCode).toBe(1)
+        expect(rollbackRes.data.status).toBe(409)
+        expect(rollbackRes.data.error.code).toBe('stage_transaction_rolled_back')
+        expect(rollbackRes.data.rollbackVerified).toBe(true)
+        expect(readFileSync(axleFile, 'utf8')).toBe(axleV2)
+        expect(existsSync(brakeFile)).toBe(false)
+        expect(
+          loreStatus(managedRepo, [relAxle, relBrake]).some(
+            (e) => (e.path === relAxle || e.path === relBrake) && e.flagStaged
+          )
+        ).toBe(false)
+
+        // 5. Clean real staging succeeds and independent Lore status verifies flagStaged === true on both paths.
+        const cleanStage = runCli([
+          'stage-patch',
+          goodPropId,
+          '--config-dir',
+          managedCfg,
+          '--agent',
+          'shawn',
+          '--checksum',
+          goodChecksum,
+          '--base-revision',
+          revB
+        ])
+        expect(cleanStage.exitCode).toBe(0)
+        expect(cleanStage.data.result.staged).toBe(true)
+        expect(cleanStage.data.result.resolvedHeadRevision).toBe(revB)
+        expect(cleanStage.data.result.verifiedStagedPaths).toContain(relAxle)
+        expect(cleanStage.data.result.verifiedStagedPaths).toContain(relBrake)
+        expect(readFileSync(axleFile, 'utf8')).toContain('Mode = 5')
+        expect(existsSync(brakeFile)).toBe(true)
+
+        const independentStatus = loreStatus(managedRepo, [relAxle, relBrake])
+        expect(independentStatus.some((e) => e.path === relAxle && e.flagStaged)).toBe(true)
+        expect(independentStatus.some((e) => e.path === relBrake && e.flagStaged)).toBe(true)
+      } finally {
+        managedDaemon.stop()
+        unbornDaemon.stop()
+        plainDaemon.stop()
+        for (const dir of [managedBase, managedCfg, unbornBase, unbornCfg, plainRepo, plainCfg, assets]) {
           rmSync(dir, { recursive: true, force: true })
         }
       }

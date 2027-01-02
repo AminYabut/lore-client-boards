@@ -764,10 +764,20 @@ async function run() {
         const pendingProposals = readLocalProposals(repoRoot).filter((p) => p.reviewState === 'pending')
         const warnings = [
           ...missedMessages.flatMap((m) => (Array.isArray(m.warnings) ? m.warnings : [])),
-          ...pendingProposals.flatMap((p) => (Array.isArray(p.warnings) ? p.warnings : []))
+          ...pendingProposals.flatMap((p) => (Array.isArray(p.warnings) ? p.warnings : [])),
+          {
+            code: 'HEAD_UNKNOWN',
+            severity: 'warning',
+            cardId: null,
+            actorId: agent,
+            conflictingOwners: [],
+            overlappingPaths: [],
+            baseRevision: null,
+            currentHeadRevision: null,
+            message: 'HEAD_UNKNOWN: offline fallback cannot resolve authoritative Lore HEAD'
+          }
         ]
-        const headPath = join(repoRoot, '.boards', 'coord', 'head_revision')
-        const branchHead = existsSync(headPath) ? readFileSync(headPath, 'utf8').trim() || null : null
+        const branchHead = null
         output(
           {
             ok: true,
@@ -930,6 +940,9 @@ async function run() {
     const payload = {}
     if (flags.get('checksum')) payload.expectedChecksumSha256 = flags.get('checksum')
     if (flags.get('base-revision')) payload.expectedBaseRevision = flags.get('base-revision')
+    if (flags.get('fail-after-write-index') !== undefined) {
+      payload.failAfterWriteIndex = Number.parseInt(flags.get('fail-after-write-index'), 10)
+    }
     const resp = await httpJson(
       endpoint,
       `/v1/coord/proposals/${encodeURIComponent(proposalId ?? '')}/stage`,

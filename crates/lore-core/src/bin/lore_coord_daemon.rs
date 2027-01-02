@@ -23,6 +23,21 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(exec_arg) = parse_arg(&args, "--lore-exec") {
+        let request = if exec_arg == "-" {
+            let mut buf = String::new();
+            let _ = io::stdin().read_to_string(&mut buf);
+            buf
+        } else {
+            exec_arg
+        };
+        let result = lore_core::native::execute_json(request).await;
+        lore_core::flush_lore_stores().await;
+        println!("{result}");
+        let _ = io::Write::flush(&mut io::stdout());
+        let _ = tokio::task::spawn_blocking(lore_core::shutdown_lore).await;
+        return;
+    }
     let repo = parse_arg(&args, "--repo")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -79,6 +94,8 @@ async fn main() {
             })
             .await;
             handle.shutdown();
+            lore_core::flush_lore_stores().await;
+            let _ = tokio::task::spawn_blocking(lore_core::shutdown_lore).await;
         }
         Err(err) => {
             eprintln!(

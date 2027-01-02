@@ -1478,7 +1478,7 @@ pub(super) fn run_read_only_repository_status(
     )
 }
 
-fn read_repository_status_sync(
+pub(super) fn read_repository_status_sync(
     repository_path: &str,
     scoped_paths: Option<Vec<lore_revision::util::path::RelativePath>>,
 ) -> Result<LoreOperationResult, LoreCommandError> {

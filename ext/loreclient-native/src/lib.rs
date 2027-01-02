@@ -268,27 +268,30 @@ impl LoreReader {
 
     /// Load the full coordination channel snapshot (inbox, proposals, presence, relay queue, tokens, audit).
     pub async fn coord_snapshot(root: String) -> Result<String, String> {
-        let result = blocking(move || {
-            Ok::<_, reader::LoreCommandError>(lore_core::coord_channel::build_snapshot(
-                std::path::Path::new(&root),
-                None,
-            ))
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-        encode(result).await
+        let snapshot =
+            lore_core::coord_channel::build_snapshot_async(std::path::Path::new(&root), None).await;
+        encode(Ok::<_, reader::LoreCommandError>(snapshot)).await
     }
 
     /// Validate and post a coordination message with secret scanning, idempotency, and overlap/base warnings.
     pub async fn coord_post_message(root: String, request_json: String) -> Result<String, String> {
+        let repo = std::path::PathBuf::from(&root);
+        let head = lore_core::coord_channel::resolve_head_revision_async(&repo)
+            .await
+            .ok();
         let result = blocking(move || {
             let req: lore_core::coord_channel::PostMessageRequest =
                 serde_json::from_str(&request_json).map_err(|e| {
                     reader::LoreCommandError::new("validation_failed", format!("Invalid JSON: {e}"))
                 })?;
-            let repo = std::path::PathBuf::from(&root);
             let mut backend = lore_core::coord_channel::default_remote_backend(&repo);
-            lore_core::coord_channel::post_message(&repo, backend.as_mut(), None, req)
+            lore_core::coord_channel::post_message_with_head(
+                &repo,
+                backend.as_mut(),
+                None,
+                req,
+                head.as_deref(),
+            )
         })
         .await
         .map_err(|error| error.to_string())?;
@@ -319,14 +322,23 @@ impl LoreReader {
 
     /// Update or release an agent/human claim lease and return claim-overlap and stale-base warnings.
     pub async fn coord_update_claim(root: String, request_json: String) -> Result<String, String> {
+        let repo = std::path::PathBuf::from(&root);
+        let head = lore_core::coord_channel::resolve_head_revision_async(&repo)
+            .await
+            .ok();
         let result = blocking(move || {
             let req: lore_core::coord_channel::ClaimUpdateRequest =
                 serde_json::from_str(&request_json).map_err(|e| {
                     reader::LoreCommandError::new("validation_failed", format!("Invalid JSON: {e}"))
                 })?;
-            let repo = std::path::PathBuf::from(&root);
             let mut backend = lore_core::coord_channel::default_remote_backend(&repo);
-            lore_core::coord_channel::update_claim(&repo, backend.as_mut(), None, req)
+            lore_core::coord_channel::update_claim_with_head(
+                &repo,
+                backend.as_mut(),
+                None,
+                req,
+                head.as_deref(),
+            )
         })
         .await
         .map_err(|error| error.to_string())?;
@@ -335,14 +347,23 @@ impl LoreReader {
 
     /// Submit a checksummed patch proposal with optional binary manifest, test logs, and screenshots.
     pub async fn coord_propose_patch(root: String, request_json: String) -> Result<String, String> {
+        let repo = std::path::PathBuf::from(&root);
+        let head = lore_core::coord_channel::resolve_head_revision_async(&repo)
+            .await
+            .ok();
         let result = blocking(move || {
             let req: lore_core::coord_channel::ProposePatchRequest =
                 serde_json::from_str(&request_json).map_err(|e| {
                     reader::LoreCommandError::new("validation_failed", format!("Invalid JSON: {e}"))
                 })?;
-            let repo = std::path::PathBuf::from(&root);
             let mut backend = lore_core::coord_channel::default_remote_backend(&repo);
-            lore_core::coord_channel::propose_patch(&repo, backend.as_mut(), None, req)
+            lore_core::coord_channel::propose_patch_with_head(
+                &repo,
+                backend.as_mut(),
+                None,
+                req,
+                head.as_deref(),
+            )
         })
         .await
         .map_err(|error| error.to_string())?;
@@ -383,21 +404,20 @@ impl LoreReader {
         expected_checksum_sha256: Option<String>,
         expected_base_revision: Option<String>,
     ) -> Result<String, String> {
-        let result = blocking(move || {
-            lore_core::coord_channel::stage_patch_proposal_with_options(
-                std::path::Path::new(&root),
-                None,
-                &proposal_id,
-                lore_core::coord_channel::StageProposalRequest {
-                    actor_id,
-                    expected_checksum_sha256,
-                    expected_base_revision,
-                    fail_after_write_index: None,
-                },
-            )
-        })
+        let repo = std::path::PathBuf::from(&root);
+        let result = lore_core::coord_channel::stage_patch_proposal_async(
+            &repo,
+            None,
+            &proposal_id,
+            lore_core::coord_channel::StageProposalRequest {
+                actor_id,
+                expected_checksum_sha256,
+                expected_base_revision,
+                fail_after_write_index: None,
+            },
+        )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(reader::LoreCommandError::from);
         encode(result).await
     }
 
@@ -539,16 +559,20 @@ impl LoreReader {
         decided_by: String,
         notes: String,
     ) -> Result<String, String> {
+        let repo = std::path::PathBuf::from(&root);
+        let head = lore_core::coord_channel::resolve_head_revision_async(&repo)
+            .await
+            .ok();
         let result = blocking(move || {
-            let repo = std::path::PathBuf::from(&root);
             let mut backend = lore_core::coord_channel::default_remote_backend(&repo);
-            lore_core::coord_channel::decide_relay_item(
+            lore_core::coord_channel::decide_relay_item_with_head(
                 &repo,
                 backend.as_mut(),
                 &relay_id,
                 approve,
                 &decided_by,
                 &notes,
+                head.as_deref(),
             )
         })
         .await
