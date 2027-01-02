@@ -806,6 +806,21 @@ export function createGateway(binding: NativeBinding) {
     if (!binding.coordConfigureServer) throw new ReaderError('reader_unsupported')
     return receive<CoordRuntimeInfo>(binding.coordConfigureServer(JSON.stringify({ configDir: '', ...options })))
   }
+  async function coordEnsureLoopbackServer(root: string, actorId: string): Promise<CoordRuntimeInfo | null> {
+    if (!binding.coordConfigureServer) return null
+    const snap = await coordSnapshot(root)
+    if (snap.serverRuntime && snap.serverRuntime.port > 0 && snap.serverRuntime.repositoryPath === root) {
+      return snap.serverRuntime
+    }
+    return coordConfigureServer({
+      repositoryPath: root,
+      actorId,
+      loopbackPort: 0,
+      relayEnabled: false,
+      relayBindAddr: '127.0.0.1',
+      relayPort: 41339
+    })
+  }
   async function coordMintToken(
     root: string,
     request: {
@@ -874,6 +889,7 @@ export function createGateway(binding: NativeBinding) {
     coordStageProposal,
     coordRelayDecide,
     coordConfigureServer,
+    coordEnsureLoopbackServer,
     coordMintToken,
     coordRevokeToken,
     coordSync

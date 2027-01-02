@@ -149,6 +149,100 @@ function queueOffline(repoRoot, route, method, body, idempotencyKey) {
   return { filePath, idempotencyKey }
 }
 
+function readLocalJsonDir(dirPath) {
+  if (!existsSync(dirPath)) return []
+  const items = []
+  for (const name of readdirSync(dirPath)) {
+    if (!name.endsWith('.json')) continue
+    try {
+      items.push(JSON.parse(readFileSync(join(dirPath, name), 'utf8')))
+    } catch {
+      // Skip unreadable or partially written local records.
+    }
+  }
+  return items
+}
+
+function readLocalCursor(repoRoot, actorId) {
+  const safe = actorId.replace(/[^A-Za-z0-9_.-]/g, '')
+  const cursorPath = join(repoRoot, '.boards', 'coord', 'cursors', `${safe}.json`)
+  if (existsSync(cursorPath)) {
+    try {
+      return JSON.parse(readFileSync(cursorPath, 'utf8'))
+    } catch {
+      // Fall through to default cursor.
+    }
+  }
+  return {
+    actorId,
+    projectId: 'ProjectKodiak',
+    lastReadSeq: 0,
+    lastReadMessageId: null,
+    ackedMessageIds: [],
+    updatedAtUtc: new Date().toISOString()
+  }
+}
+
+function readLocalMessages(repoRoot) {
+  const msgs = readLocalJsonDir(join(repoRoot, '.boards', 'coord', 'messages'))
+  msgs.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0) || String(a.messageId ?? '').localeCompare(String(b.messageId ?? '')))
+  return msgs
+}
+
+function readLocalProposals(repoRoot) {
+  const props = readLocalJsonDir(join(repoRoot, '.boards', 'coord', 'proposals'))
+  props.sort((a, b) => String(a.proposalId ?? '').localeCompare(String(b.proposalId ?? '')))
+  return props
+}
+
+function readLocalPresence(repoRoot) {
+  const list = readLocalJsonDir(join(repoRoot, '.boards', 'coord', 'presence'))
+  list.sort((a, b) => String(a.actorId ?? '').localeCompare(String(b.actorId ?? '')))
+  return list
+}
+
+function readLocalAudit(repoRoot, cardId) {
+  const logPath = join(repoRoot, '.boards', 'coord', 'audit', 'audit.jsonl')
+  if (!existsSync(logPath)) {
+    return { entries: [], chainValid: true, verifiedCount: 0, brokenAtSeq: null }
+  }
+  const raw = readFileSync(logPath, 'utf8')
+  const entries = []
+  let expectedPrev = '0'.repeat(64)
+  let expectedSeq = 1
+  let chainValid = true
+  let brokenAtSeq = null
+  let verifiedCount = 0
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    let entry
+    try {
+      entry = JSON.parse(line)
+    } catch {
+      chainValid = false
+      brokenAtSeq = expectedSeq
+      break
+    }
+    const material = `${entry.seq}|${entry.timestampUtc}|${entry.actorId}|${entry.relayedBy ?? '-'}|${entry.action}|${entry.targetId ?? '-'}|${entry.payloadSha256}|${entry.prevHash}`
+    const recomputed = sha256Hex(material)
+    if (entry.seq !== expectedSeq || entry.prevHash !== expectedPrev || entry.entryHash !== recomputed) {
+      chainValid = false
+      brokenAtSeq = entry.seq
+    } else {
+      verifiedCount += 1
+    }
+    expectedPrev = entry.entryHash
+    expectedSeq = entry.seq + 1
+    entries.push(entry)
+  }
+  return {
+    entries: cardId ? entries.filter((e) => e.cardId === cardId) : entries,
+    chainValid,
+    verifiedCount,
+    brokenAtSeq
+  }
+}
+
 async function httpJson(endpoint, route, method = 'GET', body = undefined) {
   if (!endpoint.baseUrl) {
     const err = new Error('coord_endpoint_unavailable')
@@ -276,17 +370,41 @@ async function run() {
     if (flags.get('limit')) qs.set('limit', flags.get('limit'))
     qs.set('actor', agent)
     const route = `${routeFor(endpoint, '/v1/coord/inbox', '/v1/relay/inbox')}?${qs.toString()}`
-    const resp = await httpJson(endpoint, route, 'GET')
-    output({ status: resp.status, ...resp.body }, resp.ok ? 0 : 1)
+    try {
+      const resp = await httpJson(endpoint, route, 'GET')
+      output({ status: resp.status, ...resp.body }, resp.ok ? 0 : 1)
+    } catch (err) {
+      if (err && err.offline && !endpoint.isRelay) {
+        const cursor = readLocalCursor(repoRoot, agent)
+        let messages = readLocalMessages(repoRoot)
+        if (flags.get('unread') === 'true') {
+          messages = messages.filter((m) => (m.seq ?? 0) > (cursor.lastReadSeq ?? 0))
+        }
+        const limit = flags.get('limit') ? Math.max(1, Math.min(500, Number.parseInt(flags.get('limit'), 10))) : 100
+        if (messages.length > limit) messages = messages.slice(-limit)
+        output({ ok: true, status: 200, offlineFallback: true, cursor, messages }, 0)
+      }
+      throw err
+    }
   }
 
   if (command === 'thread') {
     const cardId = positionals[0] ?? flags.get('card')
     if (!cardId) output({ ok: false, error: { code: 'validation_failed', message: 'Missing card ID' } }, 1)
+    const sinceNum = flags.get('since-seq') ? Number.parseInt(flags.get('since-seq'), 10) : 0
     const since = flags.get('since-seq') ? `?sinceSeq=${encodeURIComponent(flags.get('since-seq'))}` : ''
     const route = `${routeFor(endpoint, '/v1/coord/threads', '/v1/relay/threads')}/${encodeURIComponent(cardId)}${since}`
-    const resp = await httpJson(endpoint, route, 'GET')
-    output({ status: resp.status, ...resp.body }, resp.ok ? 0 : 1)
+    try {
+      const resp = await httpJson(endpoint, route, 'GET')
+      output({ status: resp.status, ...resp.body }, resp.ok ? 0 : 1)
+    } catch (err) {
+      if (err && err.offline && !endpoint.isRelay) {
+        const messages = readLocalMessages(repoRoot).filter((m) => m.cardId === cardId && (m.seq ?? 0) > sinceNum)
+        const proposals = readLocalProposals(repoRoot).filter((p) => p.cardId === cardId)
+        output({ ok: true, status: 200, offlineFallback: true, cardId, messages, proposals }, 0)
+      }
+      throw err
+    }
   }
 
   if (command === 'post' || command === 'reply') {
@@ -359,8 +477,48 @@ async function run() {
     const qs = new URLSearchParams({ actor: agent })
     if (flags.get('since-seq')) qs.set('sinceSeq', flags.get('since-seq'))
     const route = `${routeFor(endpoint, '/v1/coord/catchup', '/v1/relay/catchup')}?${qs.toString()}`
-    const resp = await httpJson(endpoint, route, 'GET')
-    output({ status: resp.status, ...resp.body }, resp.ok ? 0 : 1)
+    try {
+      const resp = await httpJson(endpoint, route, 'GET')
+      output({ status: resp.status, ...resp.body }, resp.ok ? 0 : 1)
+    } catch (err) {
+      if (err && err.offline && !endpoint.isRelay) {
+        const cursor = readLocalCursor(repoRoot, agent)
+        const sinceSeq = flags.get('since-seq')
+          ? Number.parseInt(flags.get('since-seq'), 10)
+          : (cursor.lastReadSeq ?? 0)
+        const missedMessages = readLocalMessages(repoRoot).filter((m) => (m.seq ?? 0) > sinceSeq)
+        const nowIso = new Date().toISOString()
+        const activePresence = readLocalPresence(repoRoot).filter((p) => String(p.leaseExpiresAtUtc ?? '') >= nowIso)
+        const pendingProposals = readLocalProposals(repoRoot).filter((p) => p.reviewState === 'pending')
+        const warnings = [
+          ...missedMessages.flatMap((m) => (Array.isArray(m.warnings) ? m.warnings : [])),
+          ...pendingProposals.flatMap((p) => (Array.isArray(p.warnings) ? p.warnings : []))
+        ]
+        const newLastReadSeq = missedMessages.reduce((acc, m) => Math.max(acc, m.seq ?? 0), cursor.lastReadSeq ?? 0)
+        const headPath = join(repoRoot, '.boards', 'coord', 'head_revision')
+        const branchHead = existsSync(headPath) ? readFileSync(headPath, 'utf8').trim() || null : null
+        output(
+          {
+            ok: true,
+            status: 200,
+            offlineFallback: true,
+            catchup: {
+              projectId: 'ProjectKodiak',
+              actorId: agent,
+              branchHead,
+              cursor,
+              missedMessages,
+              activePresence,
+              pendingProposals,
+              warnings,
+              newLastReadSeq
+            }
+          },
+          0
+        )
+      }
+      throw err
+    }
   }
 
   if (command === 'claims' || command === 'claim') {
@@ -536,9 +694,18 @@ async function run() {
   }
 
   if (command === 'audit') {
-    const qs = flags.get('card') ? `?cardId=${encodeURIComponent(flags.get('card'))}` : ''
-    const resp = await httpJson(endpoint, `/v1/coord/audit${qs}`, 'GET')
-    output({ status: resp.status, ...resp.body }, resp.ok ? 0 : 1)
+    const cardFilter = flags.get('card') ?? ''
+    const qs = cardFilter ? `?cardId=${encodeURIComponent(cardFilter)}` : ''
+    try {
+      const resp = await httpJson(endpoint, `/v1/coord/audit${qs}`, 'GET')
+      output({ status: resp.status, ...resp.body }, resp.ok ? 0 : 1)
+    } catch (err) {
+      if (err && err.offline && !endpoint.isRelay) {
+        const audit = readLocalAudit(repoRoot, cardFilter || null)
+        output({ ok: true, status: 200, offlineFallback: true, audit }, 0)
+      }
+      throw err
+    }
   }
 
   if (command === 'sync') {

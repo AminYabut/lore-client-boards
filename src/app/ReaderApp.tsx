@@ -10,6 +10,7 @@ import en from '../i18n/locales/en-US'
 import zh from '../i18n/locales/zh-CN'
 import type { Gateway, Command } from '../services/lore/nativeGateway'
 import type { ReaderApi } from '../services/lore/nativeReader'
+import { extractAssigneeFromIdentity } from '../shared/portable'
 import { Icon, Tool } from '../ui/Surface'
 import { Action, Hint, reason, type UI, type Label } from '../ui/ui'
 import { BoardView } from '../views/BoardView'
@@ -118,6 +119,10 @@ export function ReaderApp(props: { api: ReaderApi; icon: typeof icon; gateway: G
       // 只对探测结果明确为普通目录的路径给出初始化表单，不自动执行写入。
       controller.dismiss()
       desk.form('lore_repository_initialize', { directoryPath: directory })
+    } else if (!state().error && desk.root()) {
+      const activeRoot = desk.root()
+      const actor = extractAssigneeFromIdentity(desk.repositoryIdentity(), desk.options().identity) || 'local-user'
+      void gateway.coordEnsureLoopbackServer(activeRoot, actor).catch(() => {})
     }
   }
   async function choose() {

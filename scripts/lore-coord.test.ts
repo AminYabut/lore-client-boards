@@ -358,6 +358,19 @@ describe('scripts/lore-coord.mjs end-to-end', () => {
         const audit = runCli(['audit', '--config-dir', shawnCfg, '--agent', 'shawn'])
         expect(audit.exitCode).toBe(0)
         expect(audit.data.audit.chainValid).toBe(true)
+
+        // 9. Local offline read fallback when GUI/daemon is closed (empty config dir).
+        aminDaemon.stop()
+        const closedCfg = join(aminCfg, 'closed')
+        const offlineInbox = runCli(['inbox', '--repo', aminRepo, '--config-dir', closedCfg, '--agent', 'amin-codex'])
+        expect(offlineInbox.exitCode).toBe(0)
+        expect(offlineInbox.data.offlineFallback).toBe(true)
+        expect(offlineInbox.data.messages.length).toBeGreaterThanOrEqual(2)
+
+        const offlineAudit = runCli(['audit', '--repo', aminRepo, '--config-dir', closedCfg, '--agent', 'amin-codex'])
+        expect(offlineAudit.exitCode).toBe(0)
+        expect(offlineAudit.data.offlineFallback).toBe(true)
+        expect(offlineAudit.data.audit.chainValid).toBe(true)
       } finally {
         shawnDaemon.stop()
         aminDaemon.stop()
