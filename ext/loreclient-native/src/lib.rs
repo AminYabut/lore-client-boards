@@ -199,6 +199,7 @@ impl LoreReader {
         .map_err(|error| error.to_string())
     }
 
+    /// List all local task board cards and non-fatal load warnings for a repository.
     pub async fn board_list(root: String) -> Result<String, String> {
         let result = blocking(move || lore_core::task_board::board_list_cards(&root))
             .await
@@ -206,6 +207,7 @@ impl LoreReader {
         encode(result).await
     }
 
+    /// Synchronize task board cards between local `.boards/cards/` and `loreserver` metadata.
     pub async fn board_sync(root: String) -> Result<String, String> {
         let result = blocking(move || lore_core::task_board::board_sync_cards(&root))
             .await
@@ -213,6 +215,7 @@ impl LoreReader {
         encode(result).await
     }
 
+    /// Validate and atomically save a task board card JSON file under `.boards/cards/`.
     pub async fn board_save(root: String, card_json: String) -> Result<String, String> {
         let result =
             blocking(move || lore_core::task_board::board_save_card_json(&root, &card_json))
@@ -221,6 +224,7 @@ impl LoreReader {
         encode(result).await
     }
 
+    /// Delete a task board card file from `.boards/cards/` by ID.
     pub async fn board_delete(root: String, card_id: String) -> Result<String, String> {
         let result = blocking(move || lore_core::task_board::board_delete_card(&root, &card_id))
             .await
@@ -228,6 +232,7 @@ impl LoreReader {
         encode(result).await
     }
 
+    /// Add `.boards/` ignore entries to `.loreignore` and `.gitignore` idempotently.
     pub async fn board_ignore(root: String) -> Result<String, String> {
         let result = blocking(move || lore_core::task_board::board_ignore_directory(&root))
             .await
@@ -235,6 +240,7 @@ impl LoreReader {
         encode(result).await
     }
 
+    /// Analyze a conflicted file into 3-way hunks, auto-merge segments, and initial validation.
     pub async fn analyze_conflict(
         root: String,
         path: String,
@@ -243,6 +249,7 @@ impl LoreReader {
         encode(reader::analyze_conflict(root, path, session_json).await).await
     }
 
+    /// Validate merged source or JSON text for Unreal UHT ordering, brace balance, and syntax.
     pub async fn validate_merge(path: String, content: String) -> Result<String, String> {
         let result = blocking(move || {
             Ok::<_, reader::LoreCommandError>(lore_core::merge_hunk_engine::validate_merged_file(
@@ -254,7 +261,251 @@ impl LoreReader {
         encode(result).await
     }
 
+    /// Generate a paste-ready Markdown Dev Digest summary and optionally save it to `D:\Temp`.
     pub async fn dev_digest(options_json: String) -> Result<String, String> {
         encode(reader::dev_digest(options_json).await).await
+    }
+
+    /// Load the full coordination channel snapshot (inbox, proposals, presence, relay queue, tokens, audit).
+    pub async fn coord_snapshot(root: String) -> Result<String, String> {
+        let result = blocking(move || {
+            Ok::<_, reader::LoreCommandError>(lore_core::coord_channel::build_snapshot(
+                std::path::Path::new(&root),
+                None,
+            ))
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Validate and post a coordination message with secret scanning, idempotency, and overlap/base warnings.
+    pub async fn coord_post_message(root: String, request_json: String) -> Result<String, String> {
+        let result = blocking(move || {
+            let req: lore_core::coord_channel::PostMessageRequest =
+                serde_json::from_str(&request_json).map_err(|e| {
+                    reader::LoreCommandError::new("validation_failed", format!("Invalid JSON: {e}"))
+                })?;
+            let repo = std::path::PathBuf::from(&root);
+            let mut backend = lore_core::coord_channel::default_remote_backend(&repo);
+            lore_core::coord_channel::post_message(&repo, backend.as_mut(), None, req)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Acknowledge a coordination message and advance the actor's persistent read cursor.
+    pub async fn coord_ack_message(
+        root: String,
+        actor_id: String,
+        message_id: String,
+    ) -> Result<String, String> {
+        let result = blocking(move || {
+            let repo = std::path::PathBuf::from(&root);
+            let mut backend = lore_core::coord_channel::default_remote_backend(&repo);
+            lore_core::coord_channel::ack_message(
+                &repo,
+                backend.as_mut(),
+                None,
+                &actor_id,
+                &message_id,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Update or release an agent/human claim lease and return claim-overlap and stale-base warnings.
+    pub async fn coord_update_claim(root: String, request_json: String) -> Result<String, String> {
+        let result = blocking(move || {
+            let req: lore_core::coord_channel::ClaimUpdateRequest =
+                serde_json::from_str(&request_json).map_err(|e| {
+                    reader::LoreCommandError::new("validation_failed", format!("Invalid JSON: {e}"))
+                })?;
+            let repo = std::path::PathBuf::from(&root);
+            let mut backend = lore_core::coord_channel::default_remote_backend(&repo);
+            lore_core::coord_channel::update_claim(&repo, backend.as_mut(), None, req)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Submit a checksummed patch proposal with optional binary manifest, test logs, and screenshots.
+    pub async fn coord_propose_patch(root: String, request_json: String) -> Result<String, String> {
+        let result = blocking(move || {
+            let req: lore_core::coord_channel::ProposePatchRequest =
+                serde_json::from_str(&request_json).map_err(|e| {
+                    reader::LoreCommandError::new("validation_failed", format!("Invalid JSON: {e}"))
+                })?;
+            let repo = std::path::PathBuf::from(&root);
+            let mut backend = lore_core::coord_channel::default_remote_backend(&repo);
+            lore_core::coord_channel::propose_patch(&repo, backend.as_mut(), None, req)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Record a human review decision (`approved_for_handoff`, `changes_requested`, or `rejected`) on a proposal.
+    pub async fn coord_review_proposal(
+        root: String,
+        proposal_id: String,
+        request_json: String,
+    ) -> Result<String, String> {
+        let result = blocking(move || {
+            let req: lore_core::coord_channel::ReviewProposalRequest =
+                serde_json::from_str(&request_json).map_err(|e| {
+                    reader::LoreCommandError::new("validation_failed", format!("Invalid JSON: {e}"))
+                })?;
+            let repo = std::path::PathBuf::from(&root);
+            let mut backend = lore_core::coord_channel::default_remote_backend(&repo);
+            lore_core::coord_channel::review_proposal(
+                &repo,
+                backend.as_mut(),
+                None,
+                &proposal_id,
+                req,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Safely stage an approved patch proposal to the workspace with backups and dirty-file protection.
+    pub async fn coord_stage_proposal(
+        root: String,
+        actor_id: String,
+        proposal_id: String,
+    ) -> Result<String, String> {
+        let result = blocking(move || {
+            lore_core::coord_channel::stage_patch_proposal(
+                std::path::Path::new(&root),
+                &actor_id,
+                None,
+                &proposal_id,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Approve or reject an inbound or outbound item in Shawn's Relay Approval Queue.
+    pub async fn coord_relay_decide(
+        root: String,
+        relay_id: String,
+        approve: bool,
+        decided_by: String,
+        notes: String,
+    ) -> Result<String, String> {
+        let result = blocking(move || {
+            let repo = std::path::PathBuf::from(&root);
+            let mut backend = lore_core::coord_channel::default_remote_backend(&repo);
+            lore_core::coord_channel::decide_relay_item(
+                &repo,
+                backend.as_mut(),
+                &relay_id,
+                approve,
+                &decided_by,
+                &notes,
+            )
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Start or reconfigure the local loopback coordination HTTP+SSE server and optional LAN relay listener.
+    pub async fn coord_configure_server(options_json: String) -> Result<String, String> {
+        let result = blocking(move || {
+            let mut opts: lore_core::coord_server::CoordServerOptions =
+                serde_json::from_str(&options_json).map_err(|e| {
+                    reader::LoreCommandError::new("validation_failed", format!("Invalid JSON: {e}"))
+                })?;
+            if opts.config_dir.as_os_str().is_empty() {
+                opts.config_dir = lore_core::coord_channel::resolve_config_dir(None)?;
+            }
+            lore_core::coord_server::start_embedded_or_reconfigure(opts)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Mint or revoke a scoped coordination bearer token stored outside the repository tree.
+    pub async fn coord_manage_token(
+        root: String,
+        action: String,
+        payload_json: String,
+    ) -> Result<String, String> {
+        let result = blocking(move || {
+            let repo = std::path::PathBuf::from(&root);
+            let config_dir = lore_core::coord_channel::resolve_config_dir(None)?;
+            if action == "mint" {
+                let req: lore_core::coord_channel::MintTokenRequest =
+                    serde_json::from_str(&payload_json).map_err(|e| {
+                        reader::LoreCommandError::new(
+                            "validation_failed",
+                            format!("Invalid JSON: {e}"),
+                        )
+                    })?;
+                let minted =
+                    lore_core::coord_channel::mint_scoped_token(&config_dir, Some(&repo), req)?;
+                Ok::<_, reader::LoreCommandError>(serde_json::to_value(minted).unwrap_or_default())
+            } else if action == "revoke" {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&payload_json).map_err(|e| {
+                        reader::LoreCommandError::new(
+                            "validation_failed",
+                            format!("Invalid JSON: {e}"),
+                        )
+                    })?;
+                let token_id = parsed
+                    .get("tokenId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let revoked_by = parsed
+                    .get("revokedBy")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("local-admin");
+                let reason = parsed
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Revoked from UI");
+                let revoked = lore_core::coord_channel::revoke_token(
+                    &config_dir,
+                    Some(&repo),
+                    token_id,
+                    revoked_by,
+                    reason,
+                )?;
+                lore_core::coord_server::notify_embedded_revoked(&repo, token_id);
+                Ok::<_, reader::LoreCommandError>(serde_json::to_value(revoked).unwrap_or_default())
+            } else {
+                Err(reader::LoreCommandError::new(
+                    "validation_failed",
+                    format!("Unsupported token action: {action}"),
+                ))
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
+    }
+
+    /// Flush the offline coordination outbox and pull remote `coord/v1/*` updates idempotently.
+    pub async fn coord_sync(root: String) -> Result<String, String> {
+        let result = blocking(move || {
+            let repo = std::path::PathBuf::from(&root);
+            let mut backend = lore_core::coord_channel::default_remote_backend(&repo);
+            lore_core::coord_channel::sync_coord(&repo, backend.as_mut())
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        encode(result).await
     }
 }

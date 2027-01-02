@@ -35,10 +35,20 @@ tempfile = "3"
 toml_edit = "0.25.22"
 log = "0.4"
 directories = "6"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+axum = "0.8.9"
+base64 = "0.22.1"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+http = "1.6.0"
+regex = "1.13.2"
+ring = "0.17.14"
 # 归档预览只读取 ZIP 中央目录，正文不会解压或写入磁盘；关闭默认功能可避免
 # 引入本功能不需要的加密与额外压缩算法。
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+
+[[bin]]
+name = "lore-coord-daemon"
+path = "src/bin/lore_coord_daemon.rs"
 
 # 作为外部 Git 依赖时，上游工作区的 path patch 不会自动传播，因此在客户端侧
 # 携带同一份 vendored crate，确保依赖图与固定 Lore 提交完全一致：

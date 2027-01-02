@@ -6,6 +6,8 @@ mod atomic_file;
 // 自定义配色方案校验、解析与磁盘管理。
 #[allow(dead_code)]
 pub mod color_schemes;
+pub mod coord_channel;
+pub mod coord_server;
 pub mod dev_digest;
 // 只导出历史读取接口和经过白名单校验的操作入口，底层领域模块保持私有。
 #[allow(dead_code, unused_variables)]

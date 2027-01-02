@@ -255,7 +255,7 @@ pub struct TaskBoardSyncResult {
     pub synced_at: u64,
 }
 
-trait BoardMetadataBackend {
+pub(crate) trait BoardMetadataBackend {
     fn is_configured(&self) -> bool;
     fn fetch_entries(&mut self) -> Result<Vec<(String, String)>, String>;
     fn apply_mutations(
@@ -265,14 +265,14 @@ trait BoardMetadataBackend {
     ) -> Result<(), String>;
 }
 
-struct LoreBoardMetadataBackend {
+pub(crate) struct LoreBoardMetadataBackend {
     repo_root: PathBuf,
     remote_url: Option<String>,
     identity: String,
 }
 
 impl LoreBoardMetadataBackend {
-    fn for_repository(repo_root: &Path) -> Self {
+    pub(crate) fn for_repository(repo_root: &Path) -> Self {
         crate::initialize_lore();
         let remote_url = read_repository_remote_url(repo_root);
         let identity = if remote_url.is_some() {

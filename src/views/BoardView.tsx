@@ -5,6 +5,13 @@ import { Split } from '../app/Workspace'
 import { pathName } from '../features/native-reader/layout'
 import { Choice } from '../settings/Shared'
 import {
+  EMPTY_COORD_SNAPSHOT,
+  countPendingRelayItems,
+  countUnreadMessages,
+  summarizeCardCoord,
+  type CoordSnapshot
+} from '../shared/portable/coordChannelModel'
+import {
   MAX_TASK_CARD_NOTES_BYTES,
   MAX_TASK_CARD_PAYLOAD_BYTES,
   TASK_BOARD_COLUMNS,
@@ -42,6 +49,7 @@ import type { LoreFileLock } from '../types'
 import { Check, FieldInput } from '../ui/controls'
 import { Count, Filter, Icon, Tool } from '../ui/Surface'
 import { Action, type UI } from '../ui/ui'
+import { CoordInboxView, type CoordSection } from './CoordInboxView'
 
 function priorityTone(priority: TaskCardPriority): {
   text: 'destructive' | 'alert' | 'brand' | 'muted-foreground'
@@ -79,6 +87,9 @@ export function BoardView(p: { ui: UI }) {
   const assigneeFilter = signal('')
   const currentBranchOnly = signal(false)
   const showArchived = signal(false)
+
+  const coordSnap = signal<CoordSnapshot>(EMPTY_COORD_SNAPSHOT)
+  const coordDrawer = signal<{ section: CoordSection; cardId: string | null } | null>(null)
 
   const editorOpen = signal(false)
   const editingCardId = signal<string | null>(null)
@@ -200,6 +211,12 @@ export function BoardView(p: { ui: UI }) {
       if (ticket !== loadTicket) return
       cards.set(local.cards)
       warnings.set(local.warnings)
+      void gateway
+        .coordSnapshot(repoRoot)
+        .then((snap) => {
+          if (ticket === loadTicket) coordSnap.set(snap)
+        })
+        .catch(() => {})
       if (syncRemote) {
         const synced = await gateway.boardSync(repoRoot)
         if (ticket !== loadTicket) return
@@ -435,8 +452,21 @@ export function BoardView(p: { ui: UI }) {
   return (
     <Split
       ui={p.ui}
-      hideRight
-      right={() => <View />}
+      hideRight={!coordDrawer()}
+      right={() => (
+        <If when={coordDrawer()}>
+          {(drawer) => (
+            <CoordInboxView
+              ui={p.ui}
+              embedded
+              initialSection={drawer().section}
+              cardId={drawer().cardId}
+              onClose={() => coordDrawer.set(null)}
+              onSnapshot={(next) => coordSnap.set(next)}
+            />
+          )}
+        </If>
+      )}
       left={() => (
         <View class="flex-1" testID="task-board-view" style={{ minHeight: 0, backgroundColor: token('background') }}>
           <View
@@ -516,6 +546,25 @@ export function BoardView(p: { ui: UI }) {
                   glyph="shield-check"
                   label={t('taskBoardIgnoreDirectory')}
                   onPress={() => void ignoreBoardsDir()}
+                />
+              </If>
+              <Action
+                id="board-open-inbox"
+                compact
+                glyph="bell"
+                label={`${t('coordBoardOpenInbox')} (${countUnreadMessages(
+                  coordSnap(),
+                  extractAssigneeFromIdentity(desk.repositoryIdentity(), desk.options().identity) || 'local-user'
+                )})`}
+                onPress={() => coordDrawer.set({ section: 'inbox', cardId: null })}
+              />
+              <If when={countPendingRelayItems(coordSnap()) > 0 || coordSnap().serverRuntime?.relayEnabled}>
+                <Action
+                  id="board-open-relay"
+                  compact
+                  glyph="server"
+                  label={`${t('coordBoardOpenRelay')} (${countPendingRelayItems(coordSnap())})`}
+                  onPress={() => coordDrawer.set({ section: 'relay', cardId: null })}
                 />
               </If>
               <Action
@@ -701,6 +750,7 @@ export function BoardView(p: { ui: UI }) {
                               diagnostics()
                                 .filter((d) => d.lockOwnership === 'unlocked')
                                 .map((d) => d.path)
+                            const cardCoord = () => summarizeCardCoord(coordSnap(), card().id)
 
                             return (
                               <View
@@ -903,6 +953,65 @@ export function BoardView(p: { ui: UI }) {
                                   </If>
                                 </View>
 
+                                <If
+                                  when={
+                                    cardCoord().activeWorkers.length > 0 ||
+                                    cardCoord().hasClaimOverlap ||
+                                    cardCoord().hasStaleBase
+                                  }
+                                >
+                                  <View class="gap-1 flex-row" style={{ flexWrap: 'wrap' }}>
+                                    <Each of={cardCoord().activeWorkers} key={(w) => w.actorId}>
+                                      {(worker) => (
+                                        <Text
+                                          style={{
+                                            fontSize: 9,
+                                            color: token('brand'),
+                                            backgroundColor: token('brandSurface'),
+                                            paddingHorizontal: 5,
+                                            paddingVertical: 1,
+                                            borderRadius: 3
+                                          }}
+                                        >
+                                          {worker().viaRelayBy
+                                            ? `${worker().actorId} (${worker().viaRelayBy})`
+                                            : worker().actorId}
+                                        </Text>
+                                      )}
+                                    </Each>
+                                    <If when={cardCoord().hasClaimOverlap}>
+                                      <Text
+                                        style={{
+                                          fontSize: 9,
+                                          fontWeight: '600',
+                                          color: token('destructive'),
+                                          backgroundColor: token('red'),
+                                          paddingHorizontal: 5,
+                                          paddingVertical: 1,
+                                          borderRadius: 3
+                                        }}
+                                      >
+                                        {t('coordClaimOverlapBadge')}
+                                      </Text>
+                                    </If>
+                                    <If when={cardCoord().hasStaleBase}>
+                                      <Text
+                                        style={{
+                                          fontSize: 9,
+                                          fontWeight: '600',
+                                          color: token('alert'),
+                                          backgroundColor: token('orange'),
+                                          paddingHorizontal: 5,
+                                          paddingVertical: 1,
+                                          borderRadius: 3
+                                        }}
+                                      >
+                                        {t('coordStaleBaseBadge')}
+                                      </Text>
+                                    </If>
+                                  </View>
+                                </If>
+
                                 <View
                                   class="gap-1 pt-1.5 flex-row items-center"
                                   style={{ borderTopWidth: 1, borderColor: token('lineSoft') }}
@@ -933,6 +1042,20 @@ export function BoardView(p: { ui: UI }) {
                                       if (next) void persistCardMutation({ ...card(), status: next })
                                     }}
                                   />
+                                  <Action
+                                    id={`board-thread-${card().id}`}
+                                    compact
+                                    label={fmt('coordBoardThread', { count: cardCoord().messageCount })}
+                                    onPress={() => coordDrawer.set({ section: 'inbox', cardId: card().id })}
+                                  />
+                                  <If when={cardCoord().proposalCount > 0}>
+                                    <Action
+                                      id={`board-patches-${card().id}`}
+                                      compact
+                                      label={fmt('coordBoardProposals', { count: cardCoord().proposalCount })}
+                                      onPress={() => coordDrawer.set({ section: 'proposals', cardId: card().id })}
+                                    />
+                                  </If>
                                   <View class="flex-1" />
                                   <Tool
                                     id={`board-copy-${card().id}`}

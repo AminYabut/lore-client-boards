@@ -1674,16 +1674,22 @@ dependencies = [
 name = "lore-core"
 version = "0.4.0"
 dependencies = [
+ "axum",
+ "base64 0.22.1",
  "directories",
  "exr",
  "flate2",
+ "futures-util",
+ "http",
  "image",
  "log",
  "lore",
  "lore-revision",
  "lore-transport",
  "open",
+ "regex",
  "resvg",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

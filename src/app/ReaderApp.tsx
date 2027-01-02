@@ -15,6 +15,7 @@ import { Action, Hint, reason, type UI, type Label } from '../ui/ui'
 import { BoardView } from '../views/BoardView'
 import { BrowserView } from '../views/BrowserView'
 import { ChangesView } from '../views/ChangesView'
+import { CoordInboxView } from '../views/CoordInboxView'
 import { History } from '../views/History'
 import { Inspector } from '../views/Inspector'
 import { ReferenceOverview } from '../views/ReferenceOverview'
@@ -250,6 +251,9 @@ export function ReaderApp(props: { api: ReaderApi; icon: typeof icon; gateway: G
       case '4':
         if (inWorkspace) desk.activate('board')
         return
+      case '5':
+        if (inWorkspace) desk.activate('coord')
+        return
     }
   }
   const errorVisible = () => !!error() || !!desk.notice()
@@ -313,6 +317,9 @@ export function ReaderApp(props: { api: ReaderApi; icon: typeof icon; gateway: G
                   </If>
                   <If when={tab() === 'board'}>
                     <BoardView ui={ui} />
+                  </If>
+                  <If when={tab() === 'coord'}>
+                    <CoordInboxView ui={ui} />
                   </If>
                 </ResizablePanel>
               </ResizablePanelGroup>

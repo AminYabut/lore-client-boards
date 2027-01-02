@@ -6,6 +6,16 @@ import {
   validateMergedFileFallback,
   changeFileOperationPaths,
   changeFilePath,
+  EMPTY_COORD_SNAPSHOT,
+  type CoordAccessToken,
+  type CoordMintedTokenResult,
+  type CoordPatchProposal,
+  type CoordReadCursor,
+  type CoordRelayQueueItem,
+  type CoordRuntimeInfo,
+  type CoordSnapshot,
+  type CoordStageResult,
+  type CoordSyncResult,
   type TaskBoardListResult,
   type TaskBoardSyncResult,
   type TaskCard
@@ -116,6 +126,17 @@ export interface NativeBinding {
   analyzeConflict?(root: string, path: string, sessionJson?: string | null): Promise<string>
   validateMerge?(path: string, content: string): Promise<string>
   devDigest?(optionsJson: string): Promise<string>
+  coordSnapshot?(root: string): Promise<string>
+  coordPostMessage?(root: string, requestJson: string): Promise<string>
+  coordAckMessage?(root: string, actorId: string, messageId: string): Promise<string>
+  coordUpdateClaim?(root: string, requestJson: string): Promise<string>
+  coordProposePatch?(root: string, requestJson: string): Promise<string>
+  coordReviewProposal?(root: string, proposalId: string, requestJson: string): Promise<string>
+  coordStageProposal?(root: string, actorId: string, proposalId: string): Promise<string>
+  coordRelayDecide?(root: string, relayId: string, approve: boolean, decidedBy: string, notes: string): Promise<string>
+  coordConfigureServer?(optionsJson: string): Promise<string>
+  coordManageToken?(root: string, action: string, payloadJson: string): Promise<string>
+  coordSync?(root: string): Promise<string>
 }
 
 export interface StatusSnapshot {
@@ -730,6 +751,87 @@ export function createGateway(binding: NativeBinding) {
     if (!binding.devDigest) throw new ReaderError('reader_unsupported')
     return receive<DevDigestResult>(binding.devDigest(JSON.stringify(options)))
   }
+  async function coordSnapshot(root: string): Promise<CoordSnapshot> {
+    if (!binding.coordSnapshot) return EMPTY_COORD_SNAPSHOT
+    return receive<CoordSnapshot>(binding.coordSnapshot(root))
+  }
+  async function coordPostMessage(root: string, request: Record<string, unknown>): Promise<unknown> {
+    if (!binding.coordPostMessage) throw new ReaderError('reader_unsupported')
+    return receive<unknown>(binding.coordPostMessage(root, JSON.stringify(request)))
+  }
+  async function coordAckMessage(root: string, actorId: string, messageId: string): Promise<CoordReadCursor> {
+    if (!binding.coordAckMessage) throw new ReaderError('reader_unsupported')
+    return receive<CoordReadCursor>(binding.coordAckMessage(root, actorId, messageId))
+  }
+  async function coordUpdateClaim(root: string, request: Record<string, unknown>): Promise<unknown> {
+    if (!binding.coordUpdateClaim) throw new ReaderError('reader_unsupported')
+    return receive<unknown>(binding.coordUpdateClaim(root, JSON.stringify(request)))
+  }
+  async function coordProposePatch(root: string, request: Record<string, unknown>): Promise<unknown> {
+    if (!binding.coordProposePatch) throw new ReaderError('reader_unsupported')
+    return receive<unknown>(binding.coordProposePatch(root, JSON.stringify(request)))
+  }
+  async function coordReviewProposal(
+    root: string,
+    proposalId: string,
+    request: { actorId: string; decision: string; notes: string }
+  ): Promise<CoordPatchProposal> {
+    if (!binding.coordReviewProposal) throw new ReaderError('reader_unsupported')
+    return receive<CoordPatchProposal>(binding.coordReviewProposal(root, proposalId, JSON.stringify(request)))
+  }
+  async function coordStageProposal(root: string, actorId: string, proposalId: string): Promise<CoordStageResult> {
+    if (!binding.coordStageProposal) throw new ReaderError('reader_unsupported')
+    return receive<CoordStageResult>(binding.coordStageProposal(root, actorId, proposalId))
+  }
+  async function coordRelayDecide(
+    root: string,
+    relayId: string,
+    approve: boolean,
+    decidedBy: string,
+    notes: string
+  ): Promise<CoordRelayQueueItem> {
+    if (!binding.coordRelayDecide) throw new ReaderError('reader_unsupported')
+    return receive<CoordRelayQueueItem>(binding.coordRelayDecide(root, relayId, approve, decidedBy, notes))
+  }
+  async function coordConfigureServer(options: {
+    repositoryPath: string
+    configDir?: string
+    sharedRemoteDir?: string | null
+    actorId: string
+    loopbackPort: number
+    relayEnabled: boolean
+    relayBindAddr: string
+    relayPort: number
+  }): Promise<CoordRuntimeInfo> {
+    if (!binding.coordConfigureServer) throw new ReaderError('reader_unsupported')
+    return receive<CoordRuntimeInfo>(binding.coordConfigureServer(JSON.stringify({ configDir: '', ...options })))
+  }
+  async function coordMintToken(
+    root: string,
+    request: {
+      actorId: string
+      actorKind: 'human' | 'agent'
+      transport: 'loopback' | 'lan_relay'
+      scopes?: string[]
+      allowedCards?: string[] | null
+      issuedBy?: string
+      ttlSeconds?: number
+    }
+  ): Promise<CoordMintedTokenResult> {
+    if (!binding.coordManageToken) throw new ReaderError('reader_unsupported')
+    return receive<CoordMintedTokenResult>(binding.coordManageToken(root, 'mint', JSON.stringify(request)))
+  }
+  async function coordRevokeToken(
+    root: string,
+    payload: { tokenId: string; revokedBy: string; reason: string }
+  ): Promise<CoordAccessToken> {
+    if (!binding.coordManageToken) throw new ReaderError('reader_unsupported')
+    return receive<CoordAccessToken>(binding.coordManageToken(root, 'revoke', JSON.stringify(payload)))
+  }
+  async function coordSync(root: string): Promise<CoordSyncResult> {
+    if (!binding.coordSync) throw new ReaderError('reader_unsupported')
+    return receive<CoordSyncResult>(binding.coordSync(root))
+  }
 
   return {
     call,
@@ -762,7 +864,19 @@ export function createGateway(binding: NativeBinding) {
     boardIgnore,
     analyzeConflict,
     validateMerge,
-    devDigest
+    devDigest,
+    coordSnapshot,
+    coordPostMessage,
+    coordAckMessage,
+    coordUpdateClaim,
+    coordProposePatch,
+    coordReviewProposal,
+    coordStageProposal,
+    coordRelayDecide,
+    coordConfigureServer,
+    coordMintToken,
+    coordRevokeToken,
+    coordSync
   }
 }
 

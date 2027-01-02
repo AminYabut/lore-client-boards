@@ -1369,7 +1369,7 @@ export interface NativeDesktopOptions {
   bindings: { repositoryPath: string; authUrl: string; userId: string }[]
   openRoots: string[]
   recentRoots: string[]
-  view: 'history' | 'browse' | 'changes' | 'board' | 'tools'
+  view: 'history' | 'browse' | 'changes' | 'board' | 'coord' | 'tools'
   identity: string
   server: string
   stageSplit: number

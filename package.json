@@ -15,6 +15,7 @@
     "build:linux": "nsh package --target linux -o artifacts/native-linux",
     "release:prepare": "bun scripts/prepare-release.mjs",
     "version:set": "bun scripts/set-version.mjs",
+    "coord": "bun scripts/lore-coord.mjs",
     "lint": "bun lint --no-script App.tsx src tests scripts",
     "lint-fix": "bun lint --no-script --fix App.tsx src tests scripts",
     "format": "bun fmt --no-script App.tsx src tests scripts nsh.json package.json",
